@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
 from urllib.error import URLError
 from urllib.parse import urlencode
 
 from django.http import HttpResponseRedirect
 
+from payments import MissingPaymentInstrument
 from payments import PaymentError
 from payments import PaymentStatus
 from payments import RedirectNeeded
 from payments.core import BasicProvider
 
 from .forms import DummyForm
+
+if TYPE_CHECKING:
+    from payments.models import BasePayment
 
 
 class DummyProvider(BasicProvider):
@@ -65,6 +70,16 @@ class DummyProvider(BasicProvider):
             payment.captured_amount = payment.total
             return HttpResponseRedirect(payment.get_success_url())
         return HttpResponseRedirect(payment.get_failure_url())
+
+    def charge_payment_instrument(self, payment: BasePayment) -> None:
+        """Charge the stored token; succeeds whenever there is one."""
+        if not payment.get_payment_instrument_token():
+            raise MissingPaymentInstrument("No stored payment instrument to charge")
+
+        payment.transaction_id = f"dummy-charge-{payment.token}"
+        payment.captured_amount = payment.total
+        payment.save(update_fields=["transaction_id", "captured_amount"])
+        payment.change_status(PaymentStatus.CONFIRMED)
 
     def capture(self, payment, amount=None):
         payment.change_status(PaymentStatus.CONFIRMED)

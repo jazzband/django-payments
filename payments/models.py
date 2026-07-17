@@ -197,6 +197,55 @@ class BasePayment(models.Model):
     def get_process_url(self) -> str:
         return reverse("process_payment", kwargs={"token": self.token})
 
+    def charge_payment_instrument(self) -> None:
+        """Charge the stored payment instrument for ``self.total``, server-side.
+
+        Reloads the saved payment first and refuses it unless it is WAITING
+        without a ``transaction_id``, which the provider sets once it has
+        placed the charge. Concurrent calls for one payment rely on the
+        provider's idempotency key. Performs no authorization checks; the
+        caller decides who is charged and how much. See
+        :meth:`BasicProvider.charge_payment_instrument
+        <payments.core.BasicProvider.charge_payment_instrument>` for outcomes.
+        """
+        self.refresh_from_db()
+        if self.status != PaymentStatus.WAITING or self.transaction_id:
+            raise ValueError(
+                "Only waiting payments that were not charged yet can be charged."
+            )
+        provider = provider_factory(self.variant, self)
+        provider.charge_payment_instrument(self)
+
+    charge_payment_instrument.alters_data = True  # type: ignore[attr-defined]
+
+    def should_store_payment_instrument(self) -> bool:
+        """Return True to ask the provider to store the payment instrument.
+
+        Providers call this when building the checkout, so they can ask the
+        user to consent to storing the instrument.
+        """
+        return False
+
+    def get_payment_instrument_token(self) -> str | None:
+        """Return the stored payment instrument token, or None if none is usable.
+
+        Override to read it from your storage.
+        """
+        return None
+
+    def set_payment_instrument_token(self, token: str, **kwargs) -> None:
+        """Store a payment instrument token returned by the provider.
+
+        Override to save it in your storage. Providers may pass extra
+        provider-specific metadata as keyword arguments.
+        """
+
+    def invalidate_payment_instrument_token(self) -> None:
+        """Stop using the stored token: the provider reports it gone.
+
+        Override to mark it unusable in your storage.
+        """
+
     def capture(self, amount=None) -> None:
         """Capture a pre-authorized payment.
 
