@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from django import forms
+from django.utils.translation import gettext_lazy as _
 
 from payments import FraudStatus
 from payments import PaymentStatus
@@ -9,10 +10,10 @@ from payments.forms import PaymentForm
 
 class DummyForm(PaymentForm):
     RESPONSE_CHOICES = (
-        ("3ds-disabled", "3DS disabled"),
-        ("3ds-redirect", "3DS redirect"),
-        ("failure", "Gateway connection error"),
-        ("payment-error", "Gateway returned unsupported response"),
+        ("3ds-disabled", _("3DS disabled")),
+        ("3ds-redirect", _("3DS redirect")),
+        ("failure", _("Gateway connection error")),
+        ("payment-error", _("Gateway returned unsupported response")),
     )
     status = forms.ChoiceField(choices=PaymentStatus.CHOICES)
     fraud_status = forms.ChoiceField(choices=FraudStatus.CHOICES)
@@ -27,6 +28,6 @@ class DummyForm(PaymentForm):
         verification_result = cleaned_data.get("verification_result")
         if gateway_response == "3ds-redirect" and not verification_result:
             raise forms.ValidationError(
-                "When 3DS is enabled you must set post validation status"
+                _("When 3DS is enabled you must set post validation status")
             )
         return cleaned_data
