@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from django.utils.translation import gettext as _
 from requests.exceptions import HTTPError
 
 from payments import PaymentStatus
@@ -26,7 +27,7 @@ class PaymentForm(CreditCardPaymentFormWithName):
                     error_data = e.response.json()
                     errors = [error["issue"] for error in error_data["details"]]
                 else:
-                    errors = ["Internal PayPal error"]
+                    errors = [_("Internal PayPal error")]
                 self._errors["__all__"] = self.error_class(errors)
                 self.payment.change_status(PaymentStatus.ERROR)
             else:
