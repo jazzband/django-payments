@@ -5,6 +5,7 @@ from urllib.parse import urlencode
 
 from django.http import HttpResponseRedirect
 
+from payments import MissingPaymentInstrument
 from payments import PaymentError
 from payments import PaymentStatus
 from payments import RedirectNeeded
@@ -65,6 +66,17 @@ class DummyProvider(BasicProvider):
             payment.captured_amount = payment.total
             return HttpResponseRedirect(payment.get_success_url())
         return HttpResponseRedirect(payment.get_failure_url())
+
+    def autocomplete_with_wallet(self, payment) -> None:
+        """Charge the stored token; succeeds whenever there is one."""
+        renew_token = payment.get_renew_token()
+        if not renew_token:
+            raise MissingPaymentInstrument("No stored payment method to charge")
+
+        payment.transaction_id = f"dummy-wallet-charge-{payment.token}"
+        payment.captured_amount = payment.total
+        payment.save(update_fields=["transaction_id", "captured_amount"])
+        payment.change_status(PaymentStatus.CONFIRMED)
 
     def capture(self, payment, amount=None):
         payment.change_status(PaymentStatus.CONFIRMED)

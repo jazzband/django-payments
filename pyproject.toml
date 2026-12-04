@@ -79,7 +79,7 @@ addopts = [
   "--no-cov-on-fail",
   "--color=yes",
 ]
-testpaths = "payments"
+testpaths = ["payments", "testapp/testapp"]
 DJANGO_SETTINGS_MODULE = "test_settings"
 pythonpath = "."
 
