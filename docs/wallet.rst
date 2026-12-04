@@ -129,4 +129,5 @@ Implementations
 ---------------
 
 * `django-payments-payu <https://github.com/PetrDlouhy/django-payments-payu>`_
+* :class:`~payments.paypal.ppcp.PaypalPPCPProvider` with ``vault=True``
 * ``DummyProvider`` in this repository

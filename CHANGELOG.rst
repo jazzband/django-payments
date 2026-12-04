@@ -17,6 +17,9 @@ Unreleased
 - ``stripe>=15.0.1`` is now required, and support for older versions was
   dropped due to incompatible APIs. This only requires intervention if
   the ``stripe`` module is also being used directly.
+- Add ``PaypalPPCPProvider`` (PayPal Orders v2): checkout, refunds,
+  ``vault=True`` wallet support and ``apply_capture_webhook()`` /
+  ``apply_refund_webhook()``.
 - Add an optional interface for charging stored payment methods server-side
   (recurring payments): ``BasePayment.autocomplete_with_wallet()`` and
   ``BasicProvider.autocomplete_with_wallet()``. See ``docs/wallet.rst``.
