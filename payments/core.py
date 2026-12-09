@@ -143,6 +143,21 @@ class BasicProvider:
             return url + "?" + qs
         return url
 
+    def autocomplete_with_wallet(self, payment: BasePayment) -> None:
+        """Charge the stored payment method for ``payment.total``.
+
+        Set the payment status (CONFIRMED, WAITING, REJECTED, ERROR) or raise
+        MissingPaymentInstrument, PaymentInstrumentRevoked or RedirectNeeded.
+        See ``docs/wallet.rst``.
+        """
+        raise NotImplementedError
+
+    def erase_wallet(self, token: str) -> None:
+        """Revoke the stored payment method ``token`` at the provider.
+
+        No-op by default, for providers whose tokens need no revoking.
+        """
+
     def capture(self, payment, amount=None):
         raise NotImplementedError
 

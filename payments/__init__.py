@@ -63,6 +63,18 @@ class FraudStatus:
     ]
 
 
+class WalletStatus:
+    PENDING = "pending"
+    ACTIVE = "active"
+    ERASED = "erased"
+
+    CHOICES = [
+        (PENDING, pgettext_lazy("wallet status", "Pending")),
+        (ACTIVE, pgettext_lazy("wallet status", "Active")),
+        (ERASED, pgettext_lazy("wallet status", "Erased")),
+    ]
+
+
 class RedirectNeeded(Exception):
     pass
 
@@ -77,6 +89,14 @@ class PaymentError(Exception):
         super().__init__(message)
         self.code = code
         self.gateway_message = gateway_message
+
+
+class MissingPaymentInstrument(PaymentError):
+    """The payment has no stored payment method that may be charged."""
+
+
+class PaymentInstrumentRevoked(PaymentError):
+    """The provider reports the stored payment method as gone; stop using it."""
 
 
 class ExternalPostNeeded(Exception):
