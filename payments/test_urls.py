@@ -10,8 +10,11 @@ from unittest.mock import patch
 from django.db.models import QuerySet
 from django.http import HttpResponse
 from django.test import TestCase
+from django.test import override_settings
+from django.urls import path
 
 from payments import PaymentError
+from payments.urls import process_data
 
 
 class StaticCallbackTestCase(TestCase):
@@ -113,3 +116,37 @@ class ProcessDataLockingTestCase(TestCase):
         locked_queryset.get.assert_called_once_with(token=uuid.UUID(token))
         provider.process_data.assert_called_once()
         assert provider.process_data.call_args[0][0] is payment
+
+    @override_settings(ROOT_URLCONF=__name__)
+    @patch("payments.urls.provider_factory")
+    @patch("payments.urls.get_payment_model")
+    def test_process_data_routed_for_another_payment_model(
+        self, mock_get_model, mock_factory
+    ):
+        """``payment_model`` from the URLconf replaces PAYMENT_MODEL."""
+        token = "550e8400-e29b-41d4-a716-446655440000"
+        payment = Mock(variant="dummy")
+        locked_queryset = MagicMock(spec=QuerySet)
+        locked_queryset.get.return_value = payment
+        OTHER_PAYMENT_MODEL._default_manager.select_for_update.return_value = (
+            locked_queryset
+        )
+        mock_factory.return_value.process_data.return_value = HttpResponse("ok")
+
+        response = self.client.post(f"/other/{token}/")
+
+        assert response.status_code == 200
+        mock_get_model.assert_not_called()
+        locked_queryset.get.assert_called_once_with(token=uuid.UUID(token))
+        assert mock_factory.return_value.process_data.call_args[0][0] is payment
+
+
+OTHER_PAYMENT_MODEL = Mock()
+
+urlpatterns = [
+    path(
+        "other/<uuid:token>/",
+        process_data,
+        {"payment_model": OTHER_PAYMENT_MODEL},
+    ),
+]
