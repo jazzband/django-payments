@@ -304,6 +304,9 @@ These are the community providers compatible with ``django-payments``
   * - `Payzum <https://payzum.com/>`_
     - Worldwide
     - `payzum-dev/django-payments-payzum <https://github.com/payzum-dev/django-payments-payzum>`_
+  * - `Paymos <https://paymos.io/>`_
+    - Worldwide
+    - `Paymos-labs/django-payments-paymos <https://github.com/Paymos-labs/django-payments-paymos>`_
 
 
 Creating a New Provider Backend
