@@ -140,6 +140,70 @@ Example::
 PayPal
 ------
 
+.. autoclass:: payments.paypal.ppcp.PaypalPPCPProvider
+
+Example::
+
+      PAYMENT_VARIANTS = {
+          'paypal': (
+              'payments.paypal.ppcp.PaypalPPCPProvider',
+              {
+                  'client_id': 'AeA1QIZXiflr...',
+                  'secret': 'EBLtcaBGXhXHR...',
+                  # sandbox; for production use https://api-m.paypal.com
+                  'endpoint': 'https://api-m.sandbox.paypal.com',
+              }
+          ),
+          # Wallet-capable variant: vaults the payment method on checkout
+          # and enables server-initiated renewals (see the wallet docs).
+          'paypal-recurring': (
+              'payments.paypal.ppcp.PaypalPPCPProvider',
+              {
+                  'client_id': 'AeA1QIZXiflr...',
+                  'secret': 'EBLtcaBGXhXHR...',
+                  'endpoint': 'https://api-m.sandbox.paypal.com',
+                  'vault': True,
+              }
+          ),
+      }
+
+Webhooks
+~~~~~~~~
+
+A capture can settle later (eCheck, risk review): the payment then stays
+``WAITING``. PayPal can also deny or refund a payment after the fact. To
+handle these, subscribe to the ``PAYMENT.CAPTURE.COMPLETED``, ``PENDING``,
+``DENIED`` and ``REFUNDED`` events, verify each with PayPal's
+``verify-webhook-signature`` API, find the payment by ``resource.custom_id``
+(the payment's ``pk``) and, inside ``transaction.atomic()`` with the row
+fetched by ``select_for_update()``, call
+``provider.apply_capture_webhook(payment, resource)`` or
+``provider.apply_refund_webhook(payment, resource)``. A partial refund made in
+PayPal is only recorded and logged.
+
+Migrating from ``PaypalProvider``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The flow and the credentials stay the same. Add a *new* variant for this
+provider and keep the old one until its payments are finished: a payment is
+processed by the provider that created it. Differences:
+
+* No pre-authorization yet: ``capture=False`` raises ``NotImplementedError``.
+* No card fields (``PaypalCardProvider``) yet.
+* ``transaction_id`` holds the capture id, set once a capture exists.
+* ``extra_data`` stores the raw responses under ``ppcp_order``,
+  ``ppcp_capture`` and ``ppcp_refund``. To store more (e.g. the PayPal fee),
+  override ``book_capture(payment, capture)`` and add the field to
+  ``capture_fields``.
+* A payment is booked to one capture only. A second capture of the same
+  payment is logged at error level for a manual refund.
+* ``autocomplete_with_wallet()`` raises ``PaymentInstrumentRevoked`` when
+  PayPal reports the vaulted token deleted.
+
+The providers below use PayPal's v1 Payments API, which PayPal has
+deprecated; they remain for existing integrations. New integrations
+should use :class:`~payments.paypal.ppcp.PaypalPPCPProvider` above.
+
 .. autoclass:: payments.paypal.PaypalProvider
 
 Example::
