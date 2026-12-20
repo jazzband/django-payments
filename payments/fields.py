@@ -69,8 +69,8 @@ class CreditCardNumberField(forms.CharField):
 
 class CreditCardExpiryField(forms.MultiValueField):
     default_error_messages = {
-        "invalid_month": "Enter a valid month.",
-        "invalid_year": "Enter a valid year.",
+        "invalid_month": _("Enter a valid month."),
+        "invalid_year": _("Enter a valid year."),
     }
 
     def __init__(self, *args, **kwargs) -> None:
@@ -104,7 +104,7 @@ class CreditCardExpiryField(forms.MultiValueField):
         exp = super().clean(value)
         if exp and localdate() > exp:
             raise forms.ValidationError(
-                "The expiration date you entered is in the past."
+                _("The expiration date you entered is in the past.")
             )
         return exp
 
