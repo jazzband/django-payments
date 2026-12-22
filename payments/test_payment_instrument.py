@@ -1,0 +1,183 @@
+from __future__ import annotations
+
+from decimal import Decimal
+from unittest.mock import patch
+
+import pytest
+from django.db import connection
+from django.template import Context
+from django.template import Template
+
+from payments import MissingPaymentInstrument
+from payments import PaymentInstrumentRevoked
+from payments import PaymentStatus
+from payments.core import BasicProvider
+from payments.core import provider_factory
+from payments.models import BasePayment
+
+NOT_CHARGEABLE = "Only waiting payments that were not charged yet can be charged"
+
+
+class Payment(BasePayment):
+    class Meta:
+        app_label = "test_payment_instrument"
+
+
+class PaymentWithInstrument(BasePayment):
+    class Meta:
+        app_label = "test_payment_instrument"
+
+    def get_payment_instrument_token(self) -> str | None:
+        return "stored-token"
+
+
+@pytest.fixture
+def payment_table(django_db_setup, django_db_blocker):
+    with django_db_blocker.unblock(), connection.schema_editor() as editor:
+        editor.create_model(Payment)
+        editor.create_model(PaymentWithInstrument)
+    yield
+    with django_db_blocker.unblock(), connection.schema_editor() as editor:
+        editor.delete_model(Payment)
+        editor.delete_model(PaymentWithInstrument)
+
+
+@pytest.fixture
+def payment(payment_table, transactional_db) -> PaymentWithInstrument:
+    return PaymentWithInstrument.objects.create(
+        variant="default", total=Decimal("20.00"), currency="USD"
+    )
+
+
+def test_payment_hook_defaults() -> None:
+    payment = Payment()
+    assert payment.get_payment_instrument_token() is None
+    assert payment.should_store_payment_instrument() is False
+    payment.set_payment_instrument_token("token", card_masked_number="4242")
+    payment.invalidate_payment_instrument_token()
+
+
+def test_revoke_payment_instrument_default_is_noop() -> None:
+    provider_factory("default").revoke_payment_instrument("token")
+
+
+def test_provider_without_support_raises() -> None:
+    with pytest.raises(NotImplementedError):
+        BasicProvider().charge_payment_instrument(Payment())
+
+
+def test_charge_confirms_the_total(payment: PaymentWithInstrument) -> None:
+    payment.charge_payment_instrument()
+
+    payment.refresh_from_db()
+    assert payment.status == PaymentStatus.CONFIRMED
+    assert payment.captured_amount == Decimal("20.00")
+
+
+def test_charge_without_stored_instrument(payment_table, transactional_db) -> None:
+    payment = Payment.objects.create(variant="default")
+    with pytest.raises(MissingPaymentInstrument):
+        payment.charge_payment_instrument()
+
+
+def test_charge_passes_the_payment_to_the_provider_factory(
+    payment: PaymentWithInstrument,
+) -> None:
+    with patch("payments.models.provider_factory") as factory:
+        payment.charge_payment_instrument()
+
+    factory.assert_called_once_with("default", payment)
+
+
+@pytest.mark.parametrize(
+    "status",
+    [s for s, _ in PaymentStatus.CHOICES if s != PaymentStatus.WAITING],
+)
+def test_charge_refuses_payments_that_are_not_waiting(
+    payment: PaymentWithInstrument, status: str
+) -> None:
+    PaymentWithInstrument.objects.filter(pk=payment.pk).update(status=status)
+
+    with (
+        patch("payments.models.provider_factory") as factory,
+        pytest.raises(ValueError, match=NOT_CHARGEABLE),
+    ):
+        payment.charge_payment_instrument()
+
+    factory.assert_not_called()
+
+
+def test_charge_refuses_a_payment_charged_by_another_instance(
+    payment: PaymentWithInstrument,
+) -> None:
+    stale = PaymentWithInstrument.objects.get(pk=payment.pk)
+    payment.charge_payment_instrument()
+
+    with (
+        patch("payments.dummy.DummyProvider.charge_payment_instrument") as charge,
+        pytest.raises(ValueError, match=NOT_CHARGEABLE),
+    ):
+        stale.charge_payment_instrument()
+
+    charge.assert_not_called()
+
+
+def test_charge_refuses_a_charge_that_settles_later(
+    payment: PaymentWithInstrument,
+) -> None:
+    def accept_without_settling(provider, payment) -> None:
+        payment.transaction_id = "pending-capture"
+        payment.save(update_fields=["transaction_id"])
+
+    with patch(
+        "payments.dummy.DummyProvider.charge_payment_instrument",
+        autospec=True,
+        side_effect=accept_without_settling,
+    ) as charge:
+        payment.charge_payment_instrument()
+        with pytest.raises(ValueError, match=NOT_CHARGEABLE):
+            payment.charge_payment_instrument()
+
+    assert charge.call_count == 1
+    payment.refresh_from_db()
+    assert payment.status == PaymentStatus.WAITING
+
+
+def test_charge_uses_the_saved_payment(payment: PaymentWithInstrument) -> None:
+    stale = PaymentWithInstrument.objects.get(pk=payment.pk)
+    PaymentWithInstrument.objects.filter(pk=payment.pk).update(total=Decimal("10.00"))
+
+    stale.charge_payment_instrument()
+
+    payment.refresh_from_db()
+    assert payment.captured_amount == Decimal("10.00")
+
+
+def test_charge_keeps_what_the_provider_saved_before_raising(
+    payment: PaymentWithInstrument,
+) -> None:
+    def revoke(provider, payment) -> None:
+        payment.change_status(PaymentStatus.REJECTED)
+        raise PaymentInstrumentRevoked("Token deleted at the provider")
+
+    with (
+        patch(
+            "payments.dummy.DummyProvider.charge_payment_instrument",
+            autospec=True,
+            side_effect=revoke,
+        ),
+        pytest.raises(PaymentInstrumentRevoked),
+    ):
+        payment.charge_payment_instrument()
+
+    payment.refresh_from_db()
+    assert payment.status == PaymentStatus.REJECTED
+
+
+def test_templates_cannot_charge(payment: PaymentWithInstrument) -> None:
+    Template("{{ payment.charge_payment_instrument }}").render(
+        Context({"payment": payment})
+    )
+
+    payment.refresh_from_db()
+    assert payment.status == PaymentStatus.WAITING
