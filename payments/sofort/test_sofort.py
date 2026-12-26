@@ -118,6 +118,26 @@ def test_provider_redirects_on_failure(
 
 @patch("xmltodict.parse")
 @patch("requests.post")
+@patch("payments.sofort.redirect")
+def test_provider_redirects_on_aborted_transaction(
+    mocked_redirect: MagicMock,
+    mocked_post: MagicMock,
+    mocked_parser: MagicMock,
+    payment: Payment,
+    provider: SofortProvider,
+) -> None:
+    transaction_id = "1234"
+    request = MagicMock()
+    request.GET = {"trans": transaction_id}
+    mocked_parser.return_value = {"transactions": {"transaction_details": None}}
+    provider.process_data(payment, request)
+    assert payment.status == PaymentStatus.REJECTED
+    assert payment.captured_amount == 0
+    assert payment.transaction_id == transaction_id
+
+
+@patch("xmltodict.parse")
+@patch("requests.post")
 def test_provider_refunds_payment(
     mocked_post: MagicMock,
     mocked_parser: MagicMock,
