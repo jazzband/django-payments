@@ -10,11 +10,13 @@ import logging
 from uuid import uuid4
 
 from django.db import models
+from django.db import router
 from django.urls import reverse
 from django.utils.translation import gettext_lazy as _
 from phonenumber_field.modelfields import PhoneNumberField
 
 from . import FraudStatus
+from . import MissingPaymentInstrument
 from . import PaymentStatus
 from . import PurchasedItem
 from .core import provider_factory
@@ -200,19 +202,28 @@ class BasePayment(models.Model):
     def charge_payment_instrument(self) -> None:
         """Charge the stored payment instrument for ``self.total``, server-side.
 
-        Reloads the saved payment first and refuses it unless it is WAITING
-        without a ``transaction_id``, which the provider sets once it has
-        placed the charge. Concurrent calls for one payment rely on the
-        provider's idempotency key. Performs no authorization checks; the
-        caller decides who is charged and how much. See
+        Reloads the saved payment from the write database first and refuses
+        it unless it is WAITING with a ``token`` and without a
+        ``transaction_id``, which the provider sets once it has placed the
+        charge. Raises MissingPaymentInstrument when
+        ``get_payment_instrument_token()`` returns nothing. Concurrent calls
+        for one payment rely on the provider's idempotency key. Performs no
+        authorization checks; the caller decides who is charged and how
+        much. See
         :meth:`BasicProvider.charge_payment_instrument
         <payments.core.BasicProvider.charge_payment_instrument>` for outcomes.
         """
-        self.refresh_from_db()
-        if self.status != PaymentStatus.WAITING or self.transaction_id:
+        self.refresh_from_db(using=router.db_for_write(type(self), instance=self))
+        if (
+            self.status != PaymentStatus.WAITING
+            or self.transaction_id
+            or not self.token
+        ):
             raise ValueError(
                 "Only waiting payments that were not charged yet can be charged."
             )
+        if not self.get_payment_instrument_token():
+            raise MissingPaymentInstrument("No stored payment instrument to charge")
         provider = provider_factory(self.variant, self)
         provider.charge_payment_instrument(self)
 

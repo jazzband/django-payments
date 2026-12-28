@@ -7,6 +7,7 @@ import pytest
 from django.db import connection
 from django.template import Context
 from django.template import Template
+from django.test import override_settings
 
 from payments import MissingPaymentInstrument
 from payments import PaymentInstrumentRevoked
@@ -78,6 +79,55 @@ def test_charge_without_stored_instrument(payment_table, transactional_db) -> No
     payment = Payment.objects.create(variant="default")
     with pytest.raises(MissingPaymentInstrument):
         payment.charge_payment_instrument()
+
+
+def test_charge_refuses_a_payment_without_instrument_before_the_provider(
+    payment_table, transactional_db
+) -> None:
+    payment = Payment.objects.create(variant="default")
+    with (
+        patch("payments.models.provider_factory") as factory,
+        pytest.raises(MissingPaymentInstrument),
+    ):
+        payment.charge_payment_instrument()
+
+    factory.assert_not_called()
+
+
+def test_charge_refuses_a_payment_without_token(
+    payment_table, transactional_db
+) -> None:
+    PaymentWithInstrument.objects.bulk_create(
+        [PaymentWithInstrument(variant="default", total=Decimal("20.00"))]
+    )
+    payment = PaymentWithInstrument.objects.get()
+    assert payment.token == ""
+
+    with (
+        patch("payments.models.provider_factory") as factory,
+        pytest.raises(ValueError, match=NOT_CHARGEABLE),
+    ):
+        payment.charge_payment_instrument()
+
+    factory.assert_not_called()
+
+
+class ReadReplicaRouter:
+    def db_for_read(self, model, **hints):
+        return "replica"
+
+    def db_for_write(self, model, **hints):
+        return "default"
+
+
+def test_charge_reloads_the_payment_from_the_write_database(
+    payment: PaymentWithInstrument,
+) -> None:
+    with override_settings(DATABASE_ROUTERS=[ReadReplicaRouter()]):
+        payment.charge_payment_instrument()
+
+    payment.refresh_from_db()
+    assert payment.status == PaymentStatus.CONFIRMED
 
 
 def test_charge_passes_the_payment_to_the_provider_factory(

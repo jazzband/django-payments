@@ -6,7 +6,6 @@ from urllib.parse import urlencode
 
 from django.http import HttpResponseRedirect
 
-from payments import MissingPaymentInstrument
 from payments import PaymentError
 from payments import PaymentStatus
 from payments import RedirectNeeded
@@ -72,10 +71,7 @@ class DummyProvider(BasicProvider):
         return HttpResponseRedirect(payment.get_failure_url())
 
     def charge_payment_instrument(self, payment: BasePayment) -> None:
-        """Charge the stored token; succeeds whenever there is one."""
-        if not payment.get_payment_instrument_token():
-            raise MissingPaymentInstrument("No stored payment instrument to charge")
-
+        """Charge the stored token; always succeeds."""
         payment.transaction_id = f"dummy-charge-{payment.token}"
         payment.captured_amount = payment.total
         payment.save(update_fields=["transaction_id", "captured_amount"])

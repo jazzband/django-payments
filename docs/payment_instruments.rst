@@ -45,10 +45,12 @@ Your payment model implements these hooks on
 ``invalidate_payment_instrument_token()``
     Called by the provider when it reports the token gone. Stop using it.
 
-``charge_payment_instrument()`` on the payment reloads it from the database
-and dispatches to its provider. It refuses a payment that is not ``WAITING``
-or already has a ``transaction_id``, so a payment that was charged is not
-charged again. Two concurrent calls can still both reach the provider, so
+``charge_payment_instrument()`` on the payment reloads it from the write
+database and dispatches to its provider. It refuses a payment that is not
+``WAITING``, has no ``token`` or already has a ``transaction_id``, so a
+payment that was charged is not charged again. It raises
+``MissingPaymentInstrument`` before calling the provider when
+``get_payment_instrument_token()`` returns nothing. Two concurrent calls can still both reach the provider, so
 providers send an idempotency key derived from the payment (e.g.
 ``payment.token``) and set ``payment.transaction_id`` once the charge is
 placed. Create a new payment for every new charge, e.g. each renewal.
@@ -109,6 +111,11 @@ new payment row. Keep it in your own model, for example:
             self.instrument.revoked = True
             self.instrument.save(update_fields=["revoked"])
 
+        # Django does not inherit alters_data: set it on the override, or
+        # rendering {{ payment.invalidate_payment_instrument_token }} in a
+        # template revokes the instrument.
+        invalidate_payment_instrument_token.alters_data = True
+
 Outcomes of a charge
 --------------------
 
@@ -129,8 +136,8 @@ Outcomes of a charge
   ``invalidate_payment_instrument_token()``. Ask the user to pay again.
 * :class:`~payments.RedirectNeeded`: the user has to act after all (3-D Secure,
   CVV). Send them to the URL.
-* ``ValueError``: the payment is not ``WAITING`` or was already charged;
-  nothing was charged again.
+* ``ValueError``: the payment is not ``WAITING``, has no ``token`` (e.g.
+  created by ``bulk_create()``) or was already charged; nothing was charged.
 
 Listen to the ``payments.signals.status_changed`` signal to react to the result.
 It can fire twice for one charge when two calls race, so make receivers

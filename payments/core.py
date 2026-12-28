@@ -146,8 +146,10 @@ class BasicProvider:
     def charge_payment_instrument(self, payment: BasePayment) -> None:
         """Charge the stored payment instrument for ``payment.total``.
 
+        The payment has already checked that
+        ``payment.get_payment_instrument_token()`` returns a token.
         Set the payment status (CONFIRMED, WAITING, REJECTED, ERROR) or raise
-        MissingPaymentInstrument, PaymentInstrumentRevoked or RedirectNeeded.
+        PaymentInstrumentRevoked or RedirectNeeded.
         Send an idempotency key derived from the payment (e.g. ``payment.token``)
         so the gateway charges one payment at most once, also when retried.
         Set ``payment.transaction_id`` once the charge is placed. Call
