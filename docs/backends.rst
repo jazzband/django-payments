@@ -307,6 +307,9 @@ These are the community providers compatible with ``django-payments``
   * - `Paymos <https://paymos.io/>`_
     - Worldwide
     - `Paymos-labs/django-payments-paymos <https://github.com/Paymos-labs/django-payments-paymos>`_
+  * - `Nano (XNO, self-hosted) <https://nano.org/>`_
+    - Worldwide
+    - `dhyabi2/django-payments-nano <https://github.com/dhyabi2/django-payments-nano>`_
 
 
 Creating a New Provider Backend
