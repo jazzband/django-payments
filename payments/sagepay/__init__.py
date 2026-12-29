@@ -133,6 +133,7 @@ class SagepayProvider(BasicProvider):
             # We should neither throw 404 nor alter the payment again in such case.
             if data["Status"] == "OK":
                 payment.captured_amount = payment.total
+                payment.save(update_fields=["captured_amount"])
                 payment.change_status(PaymentStatus.CONFIRMED)
                 return redirect(success_url)
             # XXX: We should recognize AUTHENTICATED and REGISTERED in the future.

@@ -96,6 +96,7 @@ class ProcessPaymentForm(forms.Form):
         self.payment.save()
         if status == COMPLETED:
             self.payment.captured_amount = self.payment.total
+            self.payment.save(update_fields=["captured_amount"])
             self.payment.change_status(PaymentStatus.CONFIRMED)
         elif status == REJECTED:
             self.payment.change_status(PaymentStatus.REJECTED)

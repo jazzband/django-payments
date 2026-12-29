@@ -79,6 +79,7 @@ def test_provider_redirects_to_success_on_payment_success(payment: Payment) -> N
 
     assert payment.status == PaymentStatus.CONFIRMED
     assert payment.captured_amount == payment.total
+    payment.save.assert_any_call(update_fields=["transaction_id", "captured_amount"])
 
 
 @pytest.mark.skip

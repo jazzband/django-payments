@@ -34,6 +34,7 @@ class PaymentForm(CreditCardPaymentFormWithName):
                 self.provider.set_response_links(self.payment, data)
                 if self.provider._capture:
                     self.payment.captured_amount = self.payment.total
+                    self.payment.save(update_fields=["captured_amount"])
                     self.payment.change_status(PaymentStatus.CONFIRMED)
                 else:
                     self.payment.change_status(PaymentStatus.PREAUTH)

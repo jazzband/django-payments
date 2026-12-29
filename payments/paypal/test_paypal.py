@@ -16,6 +16,7 @@ from payments import PaymentError
 from payments import PaymentStatus
 from payments import PurchasedItem
 from payments import RedirectNeeded
+from payments.models import PaymentAttributeProxy
 
 from . import PaypalCardProvider
 from . import PaypalProvider
@@ -113,6 +114,10 @@ class Payment(Mock):
             }
         }
     )
+
+    @property
+    def attrs(self) -> PaymentAttributeProxy:
+        return PaymentAttributeProxy(self)
 
     @property
     def pk(self) -> int:
@@ -377,6 +382,7 @@ def test_provider_redirects_on_success_captured_payment(
     paypal_payment.refresh_from_db()
     assert paypal_payment.status == PaymentStatus.CONFIRMED
     assert paypal_payment.captured_amount == paypal_payment.total
+    assert json.loads(paypal_payment.extra_data)["payer_info"] == "test123"
 
 
 @patch("requests.request")
@@ -417,6 +423,7 @@ def test_provider_redirects_on_success_preauth_payment(
     paypal_payment.refresh_from_db()
     assert paypal_payment.status == PaymentStatus.PREAUTH
     assert paypal_payment.captured_amount == Decimal(0)
+    assert json.loads(paypal_payment.extra_data)["payer_info"] == "test123"
 
 
 @patch("payments.paypal.redirect")
@@ -471,7 +478,11 @@ def test_provider_renews_access_token(
 
 @pytest.fixture
 def paypal_card_payment() -> Payment:
-    return Payment(extra_data="")
+    Payment.objects.delete()
+    payment = Payment.objects.create()
+    payment.extra_data = ""
+    payment.save()
+    return payment
 
 
 @pytest.fixture
@@ -522,6 +533,10 @@ def test_provider_raises_redirect_needed_on_success_captured_payment_card(
     assert paypal_card_payment.captured_amount == paypal_card_payment.total
     assert paypal_card_payment.transaction_id == transaction_id
     assert "refund" in links
+    paypal_card_payment.refresh_from_db()
+    assert paypal_card_payment.status == PaymentStatus.CONFIRMED
+    assert paypal_card_payment.captured_amount == paypal_card_payment.total
+    assert paypal_card_payment.transaction_id == transaction_id
 
 
 def test_provider_raises_redirect_needed_on_success_preauth_payment_card(

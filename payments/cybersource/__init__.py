@@ -111,8 +111,12 @@ class CyberSourceProvider(BasicProvider):
     def _change_status_to_confirmed(self, payment) -> None:
         if self._capture:
             payment.captured_amount = payment.total
+            payment.save(
+                update_fields=["captured_amount", "fraud_status", "fraud_message"]
+            )
             payment.change_status(PaymentStatus.CONFIRMED)
         else:
+            payment.save(update_fields=["fraud_status", "fraud_message"])
             payment.change_status(PaymentStatus.PREAUTH)
 
     def _set_proper_payment_status_from_reason_code(self, payment, reason_code) -> None:
@@ -175,6 +179,7 @@ class CyberSourceProvider(BasicProvider):
         if response.reasonCode == AUTHENTICATE_REQUIRED:
             xid = response.payerAuthEnrollReply.xid
             payment.attrs.xid = xid
+            payment.save(update_fields=["transaction_id", "extra_data"])
             payment.change_status(
                 PaymentStatus.WAITING, message=_("3-D Secure verification in progress")
             )
@@ -191,6 +196,7 @@ class CyberSourceProvider(BasicProvider):
             form = BaseForm(data=payload, action=action, autosubmit=True)
             raise ExternalPostNeeded(form)
 
+        payment.save(update_fields=["transaction_id", "extra_data"])
         self._set_proper_payment_status_from_reason_code(payment, response.reasonCode)
 
     def capture(self, payment, amount=None):
@@ -200,7 +206,9 @@ class CyberSourceProvider(BasicProvider):
         response = self._make_request(payment, params)
         if response.reasonCode == ACCEPTED:
             payment.transaction_id = response.requestID
+            payment.save(update_fields=["transaction_id", "extra_data"])
         elif response.reasonCode == TRANSACTION_SETTLED:
+            payment.save(update_fields=["extra_data"])
             payment.change_status(PaymentStatus.CONFIRMED)
         else:
             payment.save()
@@ -490,6 +498,7 @@ class CyberSourceProvider(BasicProvider):
         )
         response = self._make_request(payment, params)
         payment.transaction_id = response.requestID
+        payment.save(update_fields=["transaction_id", "extra_data"])
         with contextlib.suppress(PaymentError):
             self._set_proper_payment_status_from_reason_code(
                 payment, response.reasonCode

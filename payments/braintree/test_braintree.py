@@ -70,6 +70,7 @@ def test_provider_redirects_to_success_on_payment_success(payment: Payment) -> N
     assert payment.status == PaymentStatus.CONFIRMED
     assert payment.captured_amount == payment.total
     assert payment.transaction_id == transaction_id
+    payment.save.assert_any_call(update_fields=["transaction_id", "captured_amount"])
 
 
 def test_provider_shows_validation_error_message(payment: Payment) -> None:

@@ -27,10 +27,15 @@ class PaymentForm(CreditCardPaymentForm):
             if response.ok and RESPONSE_STATUS.get(data[0], False):
                 status = RESPONSE_STATUS.get(data[0], status)
                 self.payment.transaction_id = data[6]
-                self.payment.change_status(status, message=message)
                 if status == PaymentStatus.CONFIRMED:
                     self.payment.captured_amount = self.payment.total
+                    self.payment.save(
+                        update_fields=["transaction_id", "captured_amount"]
+                    )
+                    self.payment.change_status(status, message=message)
                     return cleaned_data
+                self.payment.save(update_fields=["transaction_id"])
+                self.payment.change_status(status, message=message)
                 self.payment.change_status(status)
 
             errors = [data[3]]

@@ -107,6 +107,7 @@ def test_process_data_payment_accepted(payment: Payment) -> None:
     response = provider.process_data(payment, request)
     assert isinstance(response, HttpResponse)
     assert payment.status == PaymentStatus.CONFIRMED
+    payment.save.assert_any_call(update_fields=["captured_amount"])
 
 
 def test_process_data_payment_rejected(payment: Payment) -> None:
