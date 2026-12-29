@@ -466,6 +466,44 @@ def test_provider_renews_access_token(
     assert payment_response["access_token"] == new_token
 
 
+@pytest.mark.parametrize(
+    "status",
+    [PaymentStatus.CONFIRMED, PaymentStatus.PREAUTH, PaymentStatus.REFUNDED],
+)
+@pytest.mark.parametrize(
+    "query",
+    [{"token": "test", "PayerID": "1234"}, {"token": "test"}],
+    ids=["with_payer_id", "without_payer_id"],
+)
+@patch("requests.request")
+@patch("requests.post")
+def test_provider_keeps_state_when_return_url_is_revisited(
+    mocked_post: MagicMock,
+    mocked_request: MagicMock,
+    query: dict[str, str],
+    status: str,
+    paypal_payment: Payment,
+    paypal_provider: PaypalProvider,
+) -> None:
+    # Executing a payment replaces its links, so "execute" is no longer there.
+    paypal_payment.extra_data = json.dumps(
+        {"links": {"refund": {"href": "http://refund.com"}}}
+    )
+    paypal_payment.captured_amount = Decimal(100)
+    paypal_payment.change_status(status)
+    request = MagicMock()
+    request.GET = query
+
+    response = paypal_provider.process_data(paypal_payment, request)
+
+    assert response.status_code == 302
+    assert response["location"] == paypal_payment.get_success_url()
+    assert paypal_payment.status == status
+    assert paypal_payment.captured_amount == Decimal(100)
+    mocked_post.assert_not_called()
+    mocked_request.assert_not_called()
+
+
 # PaypalCardProvider tests
 
 

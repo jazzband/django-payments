@@ -17,6 +17,10 @@ Unreleased
 - ``stripe>=15.0.1`` is now required, and support for older versions was
   dropped due to incompatible APIs. This only requires intervention if
   the ``stripe`` module is also being used directly.
+- PayPal: revisiting the return URL of a payment that was already executed now
+  redirects to the success URL. Previously it returned a 400 response, or, if
+  ``PayerID`` was missing, marked pre-authorized and refunded payments as
+  ``rejected``.
 
 v4.1.0
 ------
