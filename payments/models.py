@@ -213,7 +213,12 @@ class BasePayment(models.Model):
         :meth:`BasicProvider.charge_payment_instrument
         <payments.core.BasicProvider.charge_payment_instrument>` for outcomes.
         """
-        self.refresh_from_db(using=router.db_for_write(type(self), instance=self))
+        if self._state.adding:
+            raise ValueError("Only saved payments can be charged.")
+        self.refresh_from_db(
+            using=router.db_for_write(type(self), instance=self),
+            fields=[field.attname for field in self._meta.concrete_fields],
+        )
         if (
             self.status != PaymentStatus.WAITING
             or self.transaction_id
@@ -251,11 +256,15 @@ class BasePayment(models.Model):
         provider-specific metadata as keyword arguments.
         """
 
+    set_payment_instrument_token.alters_data = True  # type: ignore[attr-defined]
+
     def invalidate_payment_instrument_token(self) -> None:
         """Stop using the stored token: the provider reports it gone.
 
         Override to mark it unusable in your storage.
         """
+
+    invalidate_payment_instrument_token.alters_data = True  # type: ignore[attr-defined]
 
     def capture(self, amount=None) -> None:
         """Capture a pre-authorized payment.

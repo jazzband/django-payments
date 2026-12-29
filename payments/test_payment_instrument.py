@@ -32,6 +32,17 @@ class PaymentWithInstrument(BasePayment):
         return "stored-token"
 
 
+class PaymentWithHookOverrides(BasePayment):
+    class Meta:
+        app_label = "test_payment_instrument"
+
+    def set_payment_instrument_token(self, token: str, **kwargs) -> None:
+        self.calls.append("set")
+
+    def invalidate_payment_instrument_token(self) -> None:
+        self.calls.append("invalidate")
+
+
 @pytest.fixture
 def payment_table(django_db_setup, django_db_blocker):
     with django_db_blocker.unblock(), connection.schema_editor() as editor:
@@ -128,6 +139,30 @@ def test_charge_reloads_the_payment_from_the_write_database(
 
     payment.refresh_from_db()
     assert payment.status == PaymentStatus.CONFIRMED
+
+
+def test_charge_reloads_deferred_fields_from_the_write_database(
+    payment: PaymentWithInstrument,
+) -> None:
+    deferred = PaymentWithInstrument.objects.using("default").only("pk").get()
+
+    with override_settings(DATABASE_ROUTERS=[ReadReplicaRouter()]):
+        deferred.charge_payment_instrument()
+
+    payment.refresh_from_db()
+    assert payment.status == PaymentStatus.CONFIRMED
+
+
+def test_charge_refuses_an_unsaved_payment(payment_table, transactional_db) -> None:
+    payment = PaymentWithInstrument(variant="default", total=Decimal("20.00"))
+
+    with (
+        patch("payments.models.provider_factory") as factory,
+        pytest.raises(ValueError, match="Only saved payments can be charged"),
+    ):
+        payment.charge_payment_instrument()
+
+    factory.assert_not_called()
 
 
 def test_charge_passes_the_payment_to_the_provider_factory(
@@ -231,3 +266,21 @@ def test_templates_cannot_charge(payment: PaymentWithInstrument) -> None:
 
     payment.refresh_from_db()
     assert payment.status == PaymentStatus.WAITING
+
+
+@pytest.mark.parametrize(
+    "hook", ["set_payment_instrument_token", "invalidate_payment_instrument_token"]
+)
+def test_overridden_token_hooks_alter_data(hook: str) -> None:
+    assert getattr(PaymentWithHookOverrides, hook).alters_data is True
+
+
+def test_templates_cannot_invalidate_through_an_override() -> None:
+    payment = PaymentWithHookOverrides()
+    payment.calls = []
+
+    Template("{{ payment.invalidate_payment_instrument_token }}").render(
+        Context({"payment": payment})
+    )
+
+    assert payment.calls == []

@@ -111,10 +111,14 @@ new payment row. Keep it in your own model, for example:
             self.instrument.revoked = True
             self.instrument.save(update_fields=["revoked"])
 
-        # Django does not inherit alters_data: set it on the override, or
-        # rendering {{ payment.invalidate_payment_instrument_token }} in a
-        # template revokes the instrument.
-        invalidate_payment_instrument_token.alters_data = True
+``BasePayment`` marks ``set_payment_instrument_token()`` and
+``invalidate_payment_instrument_token()`` with ``alters_data``, and Django
+passes the flag on to overrides, so templates cannot call them.
+
+``self.instrument`` is read through your database router's read database. If
+that can be a lagging replica, read the instrument from the write database in
+``get_payment_instrument_token()``, or a revoked instrument may still be
+charged.
 
 Outcomes of a charge
 --------------------
@@ -136,8 +140,11 @@ Outcomes of a charge
   ``invalidate_payment_instrument_token()``. Ask the user to pay again.
 * :class:`~payments.RedirectNeeded`: the user has to act after all (3-D Secure,
   CVV). Send them to the URL.
-* ``ValueError``: the payment is not ``WAITING``, has no ``token`` (e.g.
-  created by ``bulk_create()``) or was already charged; nothing was charged.
+* ``ValueError`` raised before the provider is called: the payment is not
+  saved, not ``WAITING``, has no ``token`` (e.g. created by ``bulk_create()``)
+  or was already charged; nothing was charged. A ``ValueError`` from a
+  ``status_changed`` receiver can come after the charge, so check the payment
+  status rather than infer the outcome from the exception.
 
 Listen to the ``payments.signals.status_changed`` signal to react to the result.
 It can fire twice for one charge when two calls race, so make receivers
