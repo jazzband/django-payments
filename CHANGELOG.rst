@@ -17,6 +17,9 @@ Unreleased
 - ``stripe>=15.0.1`` is now required, and support for older versions was
   dropped due to incompatible APIs. This only requires intervention if
   the ``stripe`` module is also being used directly.
+- ``process_data`` takes an optional ``payment_model``, so it can be routed
+  for a second payment model. See *Using more than one payment model* in the
+  docs.
 
 v4.1.0
 ------
