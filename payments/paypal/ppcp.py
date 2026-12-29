@@ -29,6 +29,7 @@ BUYER_ACTION_ISSUES = frozenset(
     {
         "INSTRUMENT_DECLINED",
         "ORDER_NOT_APPROVED",
+        "PAYER_ACTION_REQUIRED",
         "REDIRECT_PAYER_FOR_ALTERNATE_FUNDING",
     }
 )
@@ -40,6 +41,8 @@ TOKEN_GONE_ISSUES = frozenset(
         "TOKEN_ID_NOT_FOUND",
     }
 )
+# Capture statuses that will not settle; anything else not COMPLETED may.
+UNSETTLEABLE_CAPTURE_STATUSES = frozenset({"DECLINED", "FAILED"})
 # Payments whose checkout must not start again.
 SETTLED_STATUSES = frozenset(
     {
@@ -71,21 +74,21 @@ class PaypalPPCPProvider(BasicProvider):
     via the Orders v2 API, the user approves it on PayPal's page, and the
     payment is captured synchronously when they return.
 
-    With ``vault=True`` the provider stores the PayPal account for later
-    charges (see :doc:`/payment_instruments`): the user's consent is
-    requested during checkout (``store_in_vault``), the resulting vault
-    payment token is handed to ``payment.set_payment_instrument_token()``,
-    and later payments can be charged server-side through
-    ``payment.charge_payment_instrument()`` without any user interaction
-    (merchant-initiated transactions).
+    The provider can store the PayPal account for later charges (see
+    :doc:`/payment_instruments`): the user's consent is requested during
+    checkout (``store_in_vault``), the resulting vault payment token is
+    handed to ``payment.set_payment_instrument_token()``, and later payments
+    can be charged server-side through ``payment.charge_payment_instrument()``
+    without any user interaction (merchant-initiated transactions).
 
     :param client_id: Client ID of your PayPal REST application
     :param secret: Secret of your PayPal REST application
     :param endpoint: The API endpoint to use. For the sandbox environment,
         use ``'https://api-m.sandbox.paypal.com'``
     :param capture: Whether to capture the payment automatically
-    :param vault: Store the payment method on successful checkout for
-        server-initiated charges
+    :param vault: Store the PayPal account on every successful checkout;
+        without it, only when ``payment.should_store_payment_instrument()``
+        returns True
     :param brand_name: Merchant name shown on the PayPal review page
     """
 
@@ -173,6 +176,8 @@ class PaypalPPCPProvider(BasicProvider):
         headers = {
             "Authorization": self.get_access_token(),
             "Content-Type": "application/json",
+            # The default, return=minimal, may leave out the captures.
+            "Prefer": "return=representation",
         }
         if request_id:
             headers["PayPal-Request-Id"] = request_id
@@ -237,7 +242,7 @@ class PaypalPPCPProvider(BasicProvider):
         if self.brand_name:
             experience_context["brand_name"] = self.brand_name
         paypal_source: dict = {"experience_context": experience_context}
-        if self.vault:
+        if self._stores_instrument(payment):
             paypal_source["attributes"] = {
                 "vault": {
                     "store_in_vault": "ON_SUCCESS",
@@ -254,15 +259,20 @@ class PaypalPPCPProvider(BasicProvider):
             self.orders_url, body, request_id=f"create-{payment.token}"
         )
 
+    def _stores_instrument(self, payment) -> bool:
+        return self.vault or payment.should_store_payment_instrument()
+
     def get_purchase_unit(self, payment) -> dict:
-        return {
+        unit = {
             "amount": {
                 "currency_code": payment.currency,
                 "value": str(payment.total),
             },
-            "description": (payment.description or "")[:127],
             "custom_id": str(payment.pk),
         }
+        if payment.description:
+            unit["description"] = payment.description[:127]
+        return unit
 
     @staticmethod
     def _get_link(order_data, rels):
@@ -273,10 +283,11 @@ class PaypalPPCPProvider(BasicProvider):
 
     def process_data(self, payment, request):
         """Handle the buyer returning from PayPal: capture the order."""
-        if payment.status == PaymentStatus.CONFIRMED:
+        if payment.status in SETTLED_STATUSES:
             # Buyer reloaded the return URL of an already-captured payment,
             # or a webhook confirmed it before the buyer came back.
-            self._recover_vault_token(payment, request)
+            if payment.status == PaymentStatus.CONFIRMED:
+                self._recover_vault_token(payment, request)
             return redirect(payment.get_success_url())
 
         order_data = self._get_attr(payment, "ppcp_order") or {}
@@ -308,14 +319,16 @@ class PaypalPPCPProvider(BasicProvider):
         Only the capture response carries the vault token, and the webhook
         does not. Reads the order once; charges and confirms nothing.
         """
-        if not self.vault or self._get_attr(payment, "ppcp_capture"):
+        if not self._stores_instrument(payment) or self._get_attr(
+            payment, "ppcp_capture"
+        ):
             return
         order_id = (self._get_attr(payment, "ppcp_order") or {}).get("id")
         if not order_id or request.GET.get("token") != order_id:
             return
         try:
             order_data = self.api_get(f"{self.orders_url}/{order_id}")
-        except requests.HTTPError as e:
+        except requests.RequestException as e:
             # The payment is paid; the buyer's next return retries this.
             logger.warning(
                 "PayPal order %s of payment %s not read for its vault token: %s",
@@ -324,9 +337,12 @@ class PaypalPPCPProvider(BasicProvider):
                 e,
             )
             return
+        capture = self._find_capture(order_data)
+        if capture is None:
+            return
         self._set_attr(payment, "ppcp_capture", order_data)
         payment.save(update_fields=["extra_data"])
-        capture_id = self._extract_capture(order_data).get("id")
+        capture_id = capture.get("id")
         if capture_id != payment.transaction_id:
             logger.error(
                 "PayPal order %s captured %s, but payment %s is booked to"
@@ -337,7 +353,7 @@ class PaypalPPCPProvider(BasicProvider):
                 payment.transaction_id,
             )
             return
-        vault_id = self._vault_id(order_data)
+        vault_id = self._vault_id(payment, order_data)
         if vault_id:
             payment.set_payment_instrument_token(vault_id)
 
@@ -373,7 +389,7 @@ class PaypalPPCPProvider(BasicProvider):
                 f"{message}; buyer sent back to PayPal",
             )
             return redirect(
-                self._get_link(body, ("redirect",))
+                self._get_link(body, ("redirect", "payer-action"))
                 or self._get_link(order_data, ("payer-action", "approve"))
             )
         if issues & UNPAYABLE_ISSUES:
@@ -391,30 +407,49 @@ class PaypalPPCPProvider(BasicProvider):
             return redirect(payment.get_failure_url())
 
         capture = self._extract_capture(capture_data)
-        vault_id = self._vault_id(capture_data)
-        if not self._claim_capture(payment, capture.get("id", "")):
-            if payment.transaction_id == capture.get("id"):
-                # A webhook booked this capture first; keep what only the
-                # return carries: the capture response and the vault token.
-                payment.refresh_from_db(fields=["status", "extra_data"])
-                self._set_attr(payment, "ppcp_capture", capture_data)
-                payment.save(update_fields=["extra_data"])
-                if vault_id and payment.status == PaymentStatus.CONFIRMED:
-                    payment.set_payment_instrument_token(vault_id)
-            return redirect(payment.get_success_url())
-        if capture.get("status") != "COMPLETED":
+        if capture.get("status") in UNSETTLEABLE_CAPTURE_STATUSES:
+            payment.save(update_fields=["extra_data"])
+            payment.change_status(
+                PaymentStatus.REJECTED, f"PayPal capture {capture.get('status')}"
+            )
+            return redirect(payment.get_failure_url())
+        vault_id = self._vault_id(payment, capture_data)
+        with self._atomic(payment):
+            if not self._claim_capture(payment, capture.get("id", "")):
+                if payment.transaction_id == capture.get("id"):
+                    # A webhook booked this capture first; keep what only the
+                    # return carries: the capture response and the vault token.
+                    payment.refresh_from_db(fields=["status", "extra_data"])
+                    self._set_attr(payment, "ppcp_capture", capture_data)
+                    payment.save(update_fields=["extra_data"])
+                    if vault_id and payment.status == PaymentStatus.CONFIRMED:
+                        payment.set_payment_instrument_token(vault_id)
+                return redirect(payment.get_success_url())
+            if capture.get("status") != "COMPLETED":
+                if vault_id:
+                    # Stored once the capture settles (apply_capture_webhook).
+                    self._set_attr(payment, "ppcp_pending_vault_id", vault_id)
+                self._hold_pending_capture(payment, capture)
+                return redirect(payment.get_success_url())
+            if self._hold_mismatched_capture(payment, capture):
+                return redirect(payment.get_success_url())
+            self.book_capture(payment, capture)
             if vault_id:
-                # Stored once the capture settles (apply_capture_webhook).
-                self._set_attr(payment, "ppcp_pending_vault_id", vault_id)
-            self._hold_pending_capture(payment, capture)
-            return redirect(payment.get_success_url())
-        self.book_capture(payment, capture)
-        if vault_id:
-            payment.set_payment_instrument_token(vault_id)
-        payment.change_status(PaymentStatus.CONFIRMED)
+                payment.set_payment_instrument_token(vault_id)
+            payment.change_status(PaymentStatus.CONFIRMED)
         return redirect(payment.get_success_url())
 
-    def _vault_id(self, capture_data) -> str | None:
+    @staticmethod
+    def _atomic(payment):
+        """One transaction for a capture's claim, booking and status change.
+
+        The claim's conditional UPDATE locks the row until the commit, so a
+        concurrent claim of the same capture waits and then finds the
+        payment confirmed.
+        """
+        return transaction.atomic(using=router.db_for_write(type(payment)))
+
+    def _vault_id(self, payment, capture_data) -> str | None:
         """The payment method PayPal vaulted during checkout, if any."""
         vault_data = (
             capture_data.get("payment_source", {})
@@ -422,17 +457,24 @@ class PaypalPPCPProvider(BasicProvider):
             .get("attributes", {})
             .get("vault", {})
         )
-        if self.vault and vault_data.get("status") == "VAULTED":
+        if self._stores_instrument(payment) and vault_data.get("status") == "VAULTED":
             return vault_data["id"]
         return None
 
     @staticmethod
-    def _extract_capture(capture_data) -> dict:
+    def _find_capture(capture_data) -> dict | None:
         purchase_units = capture_data.get("purchase_units", [])
         if purchase_units:
             captures = purchase_units[0].get("payments", {}).get("captures", [])
             if captures:
                 return captures[0]
+        return None
+
+    @classmethod
+    def _extract_capture(cls, capture_data) -> dict:
+        capture = cls._find_capture(capture_data)
+        if capture is not None:
+            return capture
         raise PaymentError(
             f"PayPal capture response has no capture object: "
             f"order {capture_data.get('id')}"
@@ -479,6 +521,29 @@ class PaypalPPCPProvider(BasicProvider):
         payment.captured_amount = payment.total
         payment.save(update_fields=list(self.capture_fields))
 
+    def _hold_mismatched_capture(self, payment, capture) -> bool:
+        """Keep the payment WAITING when the capture is not its amount.
+
+        The order is created with the payment's total, so a capture of any
+        other amount or currency needs a human. Returns whether it was held.
+        """
+        amount = capture.get("amount", {})
+        value, currency = amount.get("value"), amount.get("currency_code")
+        if (
+            value is not None
+            and Decimal(value) == payment.total
+            and currency == payment.currency
+        ):
+            return False
+        message = (
+            f"PayPal capture {capture.get('id')} is {value} {currency},"
+            f" the payment is {payment.total} {payment.currency}"
+        )
+        logger.error("Payment %s not booked: %s", payment.pk, message)
+        payment.save(update_fields=["extra_data"])
+        payment.change_status(PaymentStatus.WAITING, message)
+        return True
+
     def _hold_pending_capture(self, payment, capture) -> None:
         """Keep a payment whose capture has not settled in WAITING.
 
@@ -512,47 +577,68 @@ class PaypalPPCPProvider(BasicProvider):
         synchronous return flow. Returns the new status, or ``None`` when
         the event required no change.
 
-        A confirmed payment is never demoted by a later DENIED event:
+        A confirmed or refunded payment is never changed by a capture event:
         PayPal can deliver events out of order, and only a genuine refund
-        may move a payment out of confirmed.
+        may move a payment out of confirmed. A denial of another capture
+        than the one the payment is bound to changes nothing either.
 
         Webhook *transport* (signature verification, payment lookup) is the
         integration's business - see the webhook section in the docs.
         """
         status = capture.get("status")
+        capture_id = capture.get("id", "")
         self._set_attr(payment, "ppcp_capture_webhook", capture)
 
-        if status == "COMPLETED":
-            if payment.status == PaymentStatus.CONFIRMED:
-                payment.save(update_fields=["extra_data"])
-                return None
-            if not self._claim_capture(payment, capture.get("id", "")):
-                return None
-            self.book_capture(payment, capture)
-            vault_id = self._get_attr(payment, "ppcp_pending_vault_id")
-            if self.vault and vault_id:
-                payment.set_payment_instrument_token(vault_id)
-            payment.change_status(PaymentStatus.CONFIRMED)
-            return PaymentStatus.CONFIRMED
-
-        if status in ("DENIED", "FAILED", "DECLINED"):
-            if payment.status == PaymentStatus.CONFIRMED:
+        if payment.status in (PaymentStatus.CONFIRMED, PaymentStatus.REFUNDED):
+            if status == "COMPLETED" and capture_id != payment.transaction_id:
+                logger.error(
+                    "PayPal capture %s not booked: payment %s is already booked"
+                    " to capture %s - the payer was charged twice, refund one"
+                    " of them",
+                    capture_id,
+                    payment.pk,
+                    payment.transaction_id,
+                )
+            elif (status, payment.status) != ("COMPLETED", PaymentStatus.CONFIRMED):
                 logger.warning(
-                    "Ignoring PayPal %s webhook for already-confirmed payment %s",
+                    "Ignoring PayPal %s webhook for already-%s payment %s",
                     status,
+                    payment.status,
                     payment.pk,
                 )
-                payment.save(update_fields=["extra_data"])
-                return None
             payment.save(update_fields=["extra_data"])
+            return None
+
+        if status in ("COMPLETED", "PENDING"):
+            with self._atomic(payment):
+                if not self._claim_capture(payment, capture_id):
+                    return None
+                if status == "PENDING":
+                    self._hold_pending_capture(payment, capture)
+                    return PaymentStatus.WAITING
+                if self._hold_mismatched_capture(payment, capture):
+                    return PaymentStatus.WAITING
+                self.book_capture(payment, capture)
+                vault_id = self._get_attr(payment, "ppcp_pending_vault_id")
+                if vault_id:
+                    payment.set_payment_instrument_token(vault_id)
+                payment.change_status(PaymentStatus.CONFIRMED)
+                return PaymentStatus.CONFIRMED
+
+        if status in ("DENIED", "FAILED", "DECLINED"):
+            payment.save(update_fields=["extra_data"])
+            if payment.transaction_id and payment.transaction_id != capture_id:
+                logger.warning(
+                    "Ignoring PayPal %s webhook of capture %s: payment %s is"
+                    " bound to capture %s",
+                    status,
+                    capture_id,
+                    payment.pk,
+                    payment.transaction_id,
+                )
+                return None
             payment.change_status(PaymentStatus.REJECTED, f"PayPal capture {status}")
             return PaymentStatus.REJECTED
-
-        if status == "PENDING":
-            if not self._claim_capture(payment, capture.get("id", "")):
-                return None
-            self._hold_pending_capture(payment, capture)
-            return PaymentStatus.WAITING
 
         logger.info(
             "Unhandled PayPal capture status %s for payment %s", status, payment.pk
@@ -566,9 +652,21 @@ class PaypalPPCPProvider(BasicProvider):
         Only a refund of the whole captured amount flips the payment to
         REFUNDED; a partial refund is recorded and logged for a human,
         because the payment model has no partial-refund state to move to.
+        A refund of another capture than the booked one changes nothing.
         """
         self._set_attr(payment, "ppcp_refund_webhook", refund)
         payment.save(update_fields=["extra_data"])
+        refunded_capture = self._refunded_capture_id(refund)
+        if refunded_capture and refunded_capture != payment.transaction_id:
+            logger.warning(
+                "Ignoring PayPal refund %s of capture %s: payment %s is booked"
+                " to capture %s",
+                refund.get("id"),
+                refunded_capture,
+                payment.pk,
+                payment.transaction_id,
+            )
+            return None
         own_refunds = self._get_attr(payment, "ppcp_refund_ids") or []
         if payment.status == PaymentStatus.REFUNDED or refund.get("id") in own_refunds:
             # Already booked, e.g. by payment.refund().
@@ -587,8 +685,18 @@ class PaypalPPCPProvider(BasicProvider):
             )
             return None
 
+        payment.captured_amount = Decimal(0)
+        payment.save(update_fields=["captured_amount"])
         payment.change_status(PaymentStatus.REFUNDED, "Refunded at PayPal")
         return PaymentStatus.REFUNDED
+
+    @staticmethod
+    def _refunded_capture_id(refund) -> str | None:
+        """The capture a refund belongs to, from its ``up`` link."""
+        for link in refund.get("links", []):
+            if link.get("rel") == "up":
+                return link.get("href", "").rstrip("/").rsplit("/", 1)[-1]
+        return None
 
     # -- stored payment instruments (server-initiated charges) ------------
 
@@ -626,24 +734,34 @@ class PaypalPPCPProvider(BasicProvider):
             )
         return response.status_code == 404 and bool(TOKEN_GONE_ISSUES & set(issues))
 
+    def get_renewal_payment_source(self, payment, token) -> dict:
+        """The ``payment_source`` of a renewal order charging ``token``.
+
+        Override for tokens vaulted from another source, e.g. a card saved
+        through the JS SDK card fields, which PayPal charges as
+        ``card.vault_id`` with ``stored_credential``.
+        """
+        return {"paypal": {"vault_id": token}}
+
     def charge_payment_instrument(self, payment) -> None:
         """Charge the vaulted PayPal payment token (merchant-initiated).
 
         Call it through ``payment.charge_payment_instrument()``, which
         checks the payment first.
         """
-        renew_token = payment.get_payment_instrument_token()
         body = {
             "intent": "CAPTURE",
             "purchase_units": [self.get_purchase_unit(payment)],
-            "payment_source": {
-                "token": {"id": renew_token, "type": "PAYMENT_METHOD_TOKEN"}
-            },
+            "payment_source": self.get_renewal_payment_source(
+                payment, payment.get_payment_instrument_token()
+            ),
         }
         try:
             self.get_access_token()
-        except requests.HTTPError as e:
-            payment.change_status(PaymentStatus.ERROR, f"PayPal renewal failed: {e}")
+        except requests.RequestException as e:
+            self._fail_renewal(
+                payment, PaymentStatus.ERROR, f"PayPal renewal failed: {e}"
+            )
             return
         try:
             order_data = self.api_post(
@@ -653,14 +771,23 @@ class PaypalPPCPProvider(BasicProvider):
             )
         except requests.HTTPError as e:
             if self._is_token_gone(e):
-                payment.change_status(
-                    PaymentStatus.ERROR, "PayPal payment method no longer available"
+                self._fail_renewal(
+                    payment,
+                    PaymentStatus.ERROR,
+                    "PayPal payment method no longer available",
                 )
                 payment.invalidate_payment_instrument_token()
                 raise PaymentInstrumentRevoked(
                     f"PayPal vault token for payment {payment.pk} no longer exists"
                 ) from e
-            payment.change_status(PaymentStatus.ERROR, f"PayPal renewal failed: {e}")
+            self._fail_renewal(
+                payment, PaymentStatus.ERROR, f"PayPal renewal failed: {e}"
+            )
+            return
+        except requests.RequestException as e:
+            self._fail_renewal(
+                payment, PaymentStatus.ERROR, f"PayPal renewal outcome unknown: {e}"
+            )
             return
         self._set_attr(payment, "ppcp_order", order_data)
         payment.save(update_fields=["extra_data"])
@@ -671,35 +798,70 @@ class PaypalPPCPProvider(BasicProvider):
                     f"{self.orders_url}/{order_data['id']}/capture",
                     request_id=self.renewal_request_id(payment, "capture"),
                 )
-            except requests.HTTPError as e:
-                payment.change_status(
-                    PaymentStatus.ERROR, f"PayPal renewal capture failed: {e}"
+            except requests.RequestException as e:
+                self._fail_renewal(
+                    payment, PaymentStatus.ERROR, f"PayPal renewal capture failed: {e}"
                 )
                 return
         self._set_attr(payment, "ppcp_capture", order_data)
+        payment.save(update_fields=["extra_data"])
         if order_data.get("status") != "COMPLETED":
-            payment.save(update_fields=["extra_data"])
-            payment.change_status(
+            self._fail_renewal(
+                payment,
                 PaymentStatus.REJECTED,
                 f"PayPal renewal order status: {order_data.get('status')}",
             )
             return
         capture = self._extract_capture(order_data)
+        if capture.get("status") in UNSETTLEABLE_CAPTURE_STATUSES:
+            self._fail_renewal(
+                payment,
+                PaymentStatus.REJECTED,
+                f"PayPal capture {capture.get('status')}",
+            )
+            return
         model = type(payment)
-        db = router.db_for_write(model)
-        with transaction.atomic(using=db):
+        with self._atomic(payment):
             # The webhook takes the same lock: claim, booking and status
             # change commit together.
-            model._default_manager.using(db).select_for_update().only("pk").get(
-                pk=payment.pk
-            )
+            model._default_manager.using(
+                router.db_for_write(model)
+            ).select_for_update().only("pk").get(pk=payment.pk)
             if not self._claim_capture(payment, capture.get("id", "")):
                 return
             if capture.get("status") != "COMPLETED":
                 self._hold_pending_capture(payment, capture)
                 return
+            if self._hold_mismatched_capture(payment, capture):
+                return
             self.book_capture(payment, capture)
             payment.change_status(PaymentStatus.CONFIRMED)
+
+    def _fail_renewal(self, payment, status, message) -> None:
+        """Record a failed renewal unless the payment settled meanwhile.
+
+        The capture's webhook may have bound or confirmed the row while the
+        renewal call was failing; that outcome wins.
+        """
+        model = type(payment)
+        with self._atomic(payment):
+            current = (
+                model._default_manager.using(router.db_for_write(model))
+                .select_for_update()
+                .values_list("status", "transaction_id")
+                .get(pk=payment.pk)
+            )
+            if current != (PaymentStatus.WAITING, ""):
+                logger.warning(
+                    "Payment %s is %s with capture %r since its renewal started;"
+                    " not recording: %s",
+                    payment.pk,
+                    current[0],
+                    current[1],
+                    message,
+                )
+                return
+            payment.change_status(status, message)
 
     def revoke_payment_instrument(self, token) -> None:
         """Delete the vaulted payment method (cancels future renewals).
@@ -720,6 +882,11 @@ class PaypalPPCPProvider(BasicProvider):
     # -- refunds -----------------------------------------------------------
 
     def refund(self, payment, amount=None) -> Decimal:
+        """Refund the booked capture.
+
+        A PENDING refund returns 0: nothing is booked until its
+        ``PAYMENT.CAPTURE.REFUNDED`` webhook (``apply_refund_webhook()``).
+        """
         if not payment.transaction_id:
             raise PaymentError(f"Payment {payment.pk} has no PayPal capture to refund")
         body = {}
@@ -728,20 +895,29 @@ class PaypalPPCPProvider(BasicProvider):
                 "currency_code": payment.currency,
                 "value": str(amount),
             }
+        refunded = "full" if amount is None else f"{Decimal(amount):.2f}"
+        captured = f"{Decimal(payment.captured_amount):.2f}"
         refund_data = self.api_post(
             f"{self.captures_url}/{payment.transaction_id}/refund",
             body,
             # Successive refunds differ in the remaining captured amount.
-            request_id=f"refund-{payment.token}-{payment.captured_amount}-{amount}",
+            request_id=f"refund-{payment.token}-{captured}-{refunded}",
         )
         self._set_attr(payment, "ppcp_refund", refund_data)
-        own_refunds = self._get_attr(payment, "ppcp_refund_ids") or []
-        self._set_attr(
-            payment, "ppcp_refund_ids", [*own_refunds, refund_data.get("id")]
-        )
-        payment.save(update_fields=["extra_data"])
-        if refund_data.get("status") not in ("COMPLETED", "PENDING"):
-            raise PaymentError(
-                f"PayPal refund failed with status {refund_data.get('status')}"
+        status = refund_data.get("status")
+        if status == "COMPLETED":
+            own_refunds = self._get_attr(payment, "ppcp_refund_ids") or []
+            self._set_attr(
+                payment, "ppcp_refund_ids", [*own_refunds, refund_data.get("id")]
             )
+        payment.save(update_fields=["extra_data"])
+        if status == "PENDING":
+            logger.warning(
+                "PayPal refund %s of payment %s is pending; its webhook books it",
+                refund_data.get("id"),
+                payment.pk,
+            )
+            return Decimal(0)
+        if status != "COMPLETED":
+            raise PaymentError(f"PayPal refund failed with status {status}")
         return amount if amount is not None else payment.captured_amount

@@ -178,8 +178,13 @@ handle these, subscribe to the ``PAYMENT.CAPTURE.COMPLETED``, ``PENDING``,
 (the payment's ``pk``) and, inside ``transaction.atomic()`` with the row
 fetched by ``select_for_update()``, call
 ``provider.apply_capture_webhook(payment, resource)`` or
-``provider.apply_refund_webhook(payment, resource)``. A partial refund made in
-PayPal is only recorded and logged.
+``provider.apply_refund_webhook(payment, resource)``. A refund's
+``custom_id`` is optional (a refund made in the PayPal dashboard may lack it):
+then find the payment by the capture id in the refund's ``up`` link, which is
+the payment's ``transaction_id``. A refund of another capture than the
+payment's changes nothing. A partial refund made in PayPal is only recorded
+and logged, and a ``PENDING`` refund made with ``payment.refund()`` is booked
+once its ``REFUNDED`` event arrives.
 
 Migrating from ``PaypalProvider``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -199,6 +204,9 @@ processed by the provider that created it. Differences:
   payment is logged at error level for a manual refund.
 * ``charge_payment_instrument()`` raises ``PaymentInstrumentRevoked`` when
   PayPal reports the vaulted token deleted.
+* A ``DECLINED`` or ``FAILED`` capture rejects the payment; a capture of
+  another amount or currency than the payment's keeps it ``WAITING`` and is
+  logged at error level.
 * ``get_form()`` of a confirmed or refunded payment redirects to its success
   URL and leaves the payment as it is.
 

@@ -105,6 +105,7 @@ class PaymentStub(Payment):
     """
 
     instrument_token = None
+    store_instrument = False
 
     class Meta:
         proxy = True
@@ -131,6 +132,9 @@ class PaymentStub(Payment):
 
     def get_failure_url(self):
         return "/payment/failure/"
+
+    def should_store_payment_instrument(self):
+        return self.store_instrument
 
     def get_payment_instrument_token(self):
         return self.instrument_token
@@ -311,10 +315,21 @@ class PaypalPPCPProviderTests(PPCPTestCase):
         assert self.payment.persisted["transaction_id"] == CAPTURE_ID
         assert "ppcp_capture" in json.loads(self.payment.persisted["extra_data"])
         body = api.call_args_list[0].args[1]
-        assert body["payment_source"]["token"] == {
-            "id": VAULT_ID,
-            "type": "PAYMENT_METHOD_TOKEN",
-        }
+        assert body["payment_source"] == {"paypal": {"vault_id": VAULT_ID}}
+
+    def test_renewal_payment_source_is_an_override_point(self):
+        class CardProvider(PaypalPPCPProvider):
+            def get_renewal_payment_source(self, payment, token):
+                return {"card": {"vault_id": token}}
+
+        provider = CardProvider(client_id="client-id", secret="secret", vault=True)
+        self.payment.instrument_token = VAULT_ID
+        api = self._mock_api(provider, [capture_response()])
+
+        provider.charge_payment_instrument(self.payment)
+
+        body = api.call_args_list[0].args[1]
+        assert body["payment_source"] == {"card": {"vault_id": VAULT_ID}}
 
     def test_charge_payment_instrument_captures_created_order(self):
         self.payment.instrument_token = VAULT_ID
@@ -1285,3 +1300,361 @@ class CaptureDeclineTests(TestCase):
     def test_server_error_still_raises(self):
         with pytest.raises(requests.HTTPError):
             self._capture(paypal_response(500, {"name": "INTERNAL_SERVER_ERROR"}))
+
+
+def declined_capture_response(status="DECLINED"):
+    response = capture_response(vault=VAULT_ID)
+    response["purchase_units"][0]["payments"]["captures"][0]["status"] = status
+    return response
+
+
+class CaptureOutcomeTests(PPCPTestCase):
+    """What a capture's own status, amount and id mean for the payment."""
+
+    def _return(self, provider, *responses):
+        self.payment.extra_data = json.dumps({"ppcp_order": CREATE_ORDER_RESPONSE})
+        self.payment.save(update_fields=["extra_data"])
+        self._mock_api(provider, list(responses))
+        request = self.factory.get(
+            self.payment.get_process_url(),
+            {"token": ORDER_ID, "PayerID": "PAYER123"},
+        )
+        return provider.process_data(self.payment, request)
+
+    def test_declined_checkout_capture_rejects(self):
+        for status in ("DECLINED", "FAILED"):
+            with self.subTest(status=status):
+                self.payment = make_payment()
+                response = self._return(
+                    self.vault_provider, declined_capture_response(status)
+                )
+
+                assert response.url == self.payment.get_failure_url()
+                assert self.payment.persisted["status"] == PaymentStatus.REJECTED
+                assert self.payment.persisted["transaction_id"] == ""
+                assert self.payment.instrument_token_calls == []
+
+    def test_declined_renewal_capture_rejects(self):
+        self.payment.instrument_token = VAULT_ID
+        self._mock_api(self.vault_provider, [declined_capture_response()])
+
+        self.vault_provider.charge_payment_instrument(self.payment)
+
+        assert self.payment.persisted["status"] == PaymentStatus.REJECTED
+        assert self.payment.persisted["transaction_id"] == ""
+
+    def test_checkout_capture_of_another_amount_is_not_booked(self):
+        response = capture_response(vault=VAULT_ID)
+        capture = response["purchase_units"][0]["payments"]["captures"][0]
+        capture["amount"]["value"] = "0.01"
+
+        self._return(self.vault_provider, response)
+
+        assert self.payment.persisted["status"] == PaymentStatus.WAITING
+        assert self.payment.persisted["captured_amount"] == Decimal(0)
+        assert self.payment.instrument_token_calls == []
+
+    def test_webhook_capture_in_another_currency_is_not_booked(self):
+        capture = {
+            "id": CAPTURE_ID,
+            "status": "COMPLETED",
+            "amount": {"currency_code": "EUR", "value": "14.31"},
+        }
+
+        new_status = self.provider.apply_capture_webhook(self.payment, capture)
+
+        assert new_status == PaymentStatus.WAITING
+        assert self.payment.persisted["captured_amount"] == Decimal(0)
+        assert "14.31 EUR" in self.payment.persisted["message"]
+
+    def test_renewal_capture_of_another_amount_is_not_booked(self):
+        response = capture_response()
+        capture = response["purchase_units"][0]["payments"]["captures"][0]
+        capture["amount"]["value"] = "100.00"
+        self.payment.instrument_token = VAULT_ID
+        self._mock_api(self.vault_provider, [response])
+
+        self.vault_provider.charge_payment_instrument(self.payment)
+
+        assert self.payment.persisted["status"] == PaymentStatus.WAITING
+        assert self.payment.persisted["captured_amount"] == Decimal(0)
+
+    def test_late_denial_never_revives_a_refunded_payment(self):
+        PaymentStub.objects.filter(pk=self.payment.pk).update(
+            status=PaymentStatus.REFUNDED, transaction_id=CAPTURE_ID
+        )
+        self.payment.refresh_from_db()
+
+        for status in ("DENIED", "FAILED", "DECLINED"):
+            with self.subTest(status=status):
+                new_status = self.provider.apply_capture_webhook(
+                    self.payment, {"id": CAPTURE_ID, "status": status}
+                )
+
+                assert new_status is None
+                assert self.payment.persisted["status"] == PaymentStatus.REFUNDED
+
+    def test_denial_of_another_capture_keeps_the_payment_waiting(self):
+        PaymentStub.objects.filter(pk=self.payment.pk).update(transaction_id=CAPTURE_ID)
+        self.payment.refresh_from_db()
+
+        new_status = self.provider.apply_capture_webhook(
+            self.payment, {"id": EARLIER_CAPTURE_ID, "status": "DENIED"}
+        )
+
+        assert new_status is None
+        assert self.payment.persisted["status"] == PaymentStatus.WAITING
+
+    def test_second_completed_capture_on_a_confirmed_payment_is_logged(self):
+        PaymentStub.objects.filter(pk=self.payment.pk).update(
+            status=PaymentStatus.CONFIRMED,
+            transaction_id=EARLIER_CAPTURE_ID,
+            captured_amount=self.payment.total,
+        )
+        self.payment.refresh_from_db()
+
+        with self.assertLogs("payments.paypal.ppcp", level="ERROR") as logs:
+            new_status = self.provider.apply_capture_webhook(
+                self.payment, {"id": CAPTURE_ID, "status": "COMPLETED"}
+            )
+
+        assert new_status is None
+        assert CAPTURE_ID in logs.output[-1]
+        assert EARLIER_CAPTURE_ID in logs.output[-1]
+
+    def test_return_books_in_one_transaction(self):
+        """The return's claim, booking and confirmation commit together, so
+        the capture webhook cannot claim the same capture in between."""
+        depth = len(connection.savepoint_ids)
+        events = []
+        change_status = self.payment.change_status
+
+        def status(status, message=""):
+            events.append((status, len(connection.savepoint_ids) > depth))
+            change_status(status, message)
+
+        self.payment.change_status = status
+        self._return(self.provider, capture_response())
+
+        assert events == [(PaymentStatus.CONFIRMED, True)]
+
+    def test_webhook_books_in_one_transaction(self):
+        depth = len(connection.savepoint_ids)
+        events = []
+        change_status = self.payment.change_status
+
+        def status(status, message=""):
+            events.append((status, len(connection.savepoint_ids) > depth))
+            change_status(status, message)
+
+        self.payment.change_status = status
+        self.provider.apply_capture_webhook(
+            self.payment,
+            {
+                "id": CAPTURE_ID,
+                "status": "COMPLETED",
+                "amount": {"currency_code": "USD", "value": "14.31"},
+            },
+        )
+
+        assert events == [(PaymentStatus.CONFIRMED, True)]
+
+
+class ReturnFlowTests(PPCPTestCase):
+    def _request(self):
+        return self.factory.get(
+            self.payment.get_process_url(), {"token": ORDER_ID, "PayerID": "PAYER123"}
+        )
+
+    def test_return_to_a_refunded_payment_changes_nothing(self):
+        PaymentStub.objects.filter(pk=self.payment.pk).update(
+            status=PaymentStatus.REFUNDED,
+            extra_data=json.dumps({"ppcp_order": CREATE_ORDER_RESPONSE}),
+        )
+        self.payment.refresh_from_db()
+        api = self._mock_api(self.provider, [])
+        request = self.factory.get(self.payment.get_process_url(), {"token": ORDER_ID})
+
+        response = self.provider.process_data(self.payment, request)
+
+        assert response.url == self.payment.get_success_url()
+        assert self.payment.persisted["status"] == PaymentStatus.REFUNDED
+        api.assert_not_called()
+
+    def _confirmed_by_webhook(self):
+        PaymentStub.objects.filter(pk=self.payment.pk).update(
+            status=PaymentStatus.CONFIRMED,
+            transaction_id=CAPTURE_ID,
+            extra_data=json.dumps({"ppcp_order": CREATE_ORDER_RESPONSE}),
+        )
+        self.payment.refresh_from_db()
+        self._mock_api(self.vault_provider, [])
+
+    def test_vault_recovery_timeout_still_sends_the_buyer_to_success(self):
+        self._confirmed_by_webhook()
+        self.vault_provider.api_get = MagicMock(side_effect=requests.Timeout())
+
+        with self.assertLogs("payments.paypal.ppcp", level="WARNING"):
+            response = self.vault_provider.process_data(self.payment, self._request())
+
+        assert response.url == self.payment.get_success_url()
+
+    def test_vault_recovery_without_a_capture_still_sends_the_buyer_to_success(self):
+        self._confirmed_by_webhook()
+        self.vault_provider.api_get = MagicMock(
+            return_value={"id": ORDER_ID, "status": "COMPLETED"}
+        )
+
+        response = self.vault_provider.process_data(self.payment, self._request())
+
+        assert response.url == self.payment.get_success_url()
+        assert self.payment.instrument_token_calls == []
+
+    def test_payer_action_required_sends_the_buyer_to_authenticate(self):
+        self.payment.extra_data = json.dumps({"ppcp_order": CREATE_ORDER_RESPONSE})
+        self.payment.save(update_fields=["extra_data"])
+        self.provider.get_access_token = MagicMock(return_value="Bearer A21AAFs")
+        body = unprocessable_body("PAYER_ACTION_REQUIRED", redirect=False)
+        body["links"].append(
+            {"href": "https://www.paypal.com/3ds", "rel": "payer-action"}
+        )
+
+        with patch(
+            "payments.paypal.ppcp.requests.post",
+            return_value=paypal_response(422, body),
+        ):
+            response = self.provider.process_data(self.payment, self._request())
+
+        assert response.url == "https://www.paypal.com/3ds"
+        assert self.payment.persisted["status"] == PaymentStatus.WAITING
+
+
+class RequestFormatTests(PPCPTestCase):
+    def test_api_post_requests_the_full_representation(self):
+        self.provider.get_access_token = MagicMock(return_value="Bearer A21AAFs")
+        with patch(
+            "payments.paypal.ppcp.requests.post",
+            return_value=paypal_response(201, CREATE_ORDER_RESPONSE),
+        ) as post:
+            self.provider.api_post(self.provider.orders_url, {})
+
+        assert post.call_args.kwargs["headers"]["Prefer"] == "return=representation"
+
+    def test_purchase_unit_omits_an_empty_description(self):
+        self.payment.description = ""
+
+        unit = self.provider.get_purchase_unit(self.payment)
+
+        assert "description" not in unit
+
+    def test_get_form_vaults_when_the_payment_asks_for_it(self):
+        self.payment.store_instrument = True
+        api = self._mock_api(self.provider, [CREATE_ORDER_RESPONSE])
+
+        with pytest.raises(RedirectNeeded):
+            self.provider.get_form(self.payment)
+
+        source = api.call_args_list[0].args[1]["payment_source"]["paypal"]
+        assert source["attributes"]["vault"]["store_in_vault"] == "ON_SUCCESS"
+
+    def test_return_stores_the_token_the_payment_asked_for(self):
+        self.payment.store_instrument = True
+        self.payment.extra_data = json.dumps({"ppcp_order": CREATE_ORDER_RESPONSE})
+        self._mock_api(self.provider, [capture_response(vault=VAULT_ID)])
+        request = self.factory.get(
+            self.payment.get_process_url(), {"token": ORDER_ID, "PayerID": "PAYER123"}
+        )
+
+        self.provider.process_data(self.payment, request)
+
+        assert self.payment.instrument_token_calls == [(VAULT_ID, {})]
+
+
+class RenewalFailureTests(PPCPTestCase):
+    def test_timeout_records_an_unknown_outcome(self):
+        self.payment.instrument_token = VAULT_ID
+        self._mock_api(self.vault_provider, requests.Timeout("read timed out"))
+
+        self.vault_provider.charge_payment_instrument(self.payment)
+
+        assert self.payment.persisted["status"] == PaymentStatus.ERROR
+        assert self.payment.instrument_token == VAULT_ID
+
+    def test_failure_never_overwrites_a_confirmation_made_meanwhile(self):
+        """The capture's webhook confirmed the row while the call failed."""
+
+        def api_post(*args, **kwargs):
+            PaymentStub.objects.filter(pk=self.payment.pk).update(
+                status=PaymentStatus.CONFIRMED, transaction_id=CAPTURE_ID
+            )
+            raise http_error(500)
+
+        self.payment.instrument_token = VAULT_ID
+        self.vault_provider.get_access_token = MagicMock(return_value="Bearer A21AAFs")
+        self.vault_provider.api_post = MagicMock(side_effect=api_post)
+
+        self.vault_provider.charge_payment_instrument(self.payment)
+
+        assert self.payment.persisted["status"] == PaymentStatus.CONFIRMED
+
+
+class RefundTests(PPCPTestCase):
+    def setUp(self):
+        super().setUp()
+        PaymentStub.objects.filter(pk=self.payment.pk).update(
+            status=PaymentStatus.CONFIRMED,
+            transaction_id=CAPTURE_ID,
+            captured_amount=self.payment.total,
+        )
+        self.payment.refresh_from_db()
+
+    def _refund_link(self, capture_id):
+        return [
+            {
+                "href": "https://api-m.paypal.com/v2/payments/captures/" + capture_id,
+                "rel": "up",
+                "method": "GET",
+            }
+        ]
+
+    def test_refund_webhook_of_another_capture_changes_nothing(self):
+        refund = {
+            "id": "REFUND-3",
+            "amount": {"currency_code": "USD", "value": "14.31"},
+            "links": self._refund_link(EARLIER_CAPTURE_ID),
+        }
+
+        new_status = self.provider.apply_refund_webhook(self.payment, refund)
+
+        assert new_status is None
+        assert self.payment.persisted["status"] == PaymentStatus.CONFIRMED
+
+    def test_full_refund_webhook_clears_the_captured_amount(self):
+        refund = {
+            "id": "REFUND-4",
+            "amount": {"currency_code": "USD", "value": "14.31"},
+            "links": self._refund_link(CAPTURE_ID),
+        }
+
+        new_status = self.provider.apply_refund_webhook(self.payment, refund)
+
+        assert new_status == PaymentStatus.REFUNDED
+        assert self.payment.persisted["captured_amount"] == Decimal(0)
+
+    def test_pending_refund_is_booked_by_its_webhook(self):
+        self._mock_api(self.provider, [{"id": "REFUND-5", "status": "PENDING"}])
+
+        refunded = self.provider.refund(self.payment)
+
+        assert refunded == Decimal(0)
+        extra = json.loads(self.payment.persisted["extra_data"])
+        assert "REFUND-5" not in extra.get("ppcp_refund_ids", [])
+
+    def test_refund_key_ignores_how_the_amount_is_written(self):
+        api = self._mock_api(self.provider, [{"status": "COMPLETED"}] * 2)
+
+        self.provider.refund(self.payment, Decimal(5))
+        self.provider.refund(self.payment, Decimal("5.00"))
+
+        keys = [call.kwargs["request_id"] for call in api.call_args_list]
+        assert keys[0] == keys[1]

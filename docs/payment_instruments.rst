@@ -178,4 +178,5 @@ Charging and revoking
         instrument.token
     )
 
-``DummyProvider`` implements the charge for testing.
+:class:`~payments.paypal.ppcp.PaypalPPCPProvider` charges stored PayPal
+accounts; ``DummyProvider`` implements the charge for testing.
