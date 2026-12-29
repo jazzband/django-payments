@@ -62,6 +62,20 @@ def test_provider_raises_redirect_needed_on_success(
 
 
 @patch("payments.sagepay.redirect")
+def test_provider_accepts_values_containing_equals_sign(
+    mocked_redirect: MagicMock,
+    payment: Payment,
+    provider: SagepayProvider,
+) -> None:
+    # CAVV is base64-encoded and usually ends with padding.
+    data = "Status=OK&3DSecureStatus=OK&CAVV=AAABARR5kwAAAAAAAAAAAAAAAAA=&Amount=100.00"
+    with patch.object(SagepayProvider, "aes_dec", return_value=data):
+        provider.process_data(payment, MagicMock())
+        assert payment.status == PaymentStatus.CONFIRMED
+        assert payment.captured_amount == payment.total
+
+
+@patch("payments.sagepay.redirect")
 def test_provider_raises_redirect_needed_on_failure(
     mocked_redirect: MagicMock,
     payment: Payment,

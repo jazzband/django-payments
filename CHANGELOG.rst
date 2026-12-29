@@ -11,6 +11,8 @@ Unreleased
   confirms the payment again. Only a payment that is still ``waiting`` or
   ``input`` is confirmed, so ``status_changed`` is not sent twice and a
   refunded payment stays refunded.
+- Sagepay: a response whose values contain ``=`` (e.g.: a base64-padded
+  ``CAVV``) no longer crashes ``process_data`` with a ``ValueError``.
 - ``process_data`` locks the payment row (``select_for_update()``), so a
   webhook and a browser callback for the same payment no longer overwrite
   each other's state.

@@ -125,7 +125,7 @@ class SagepayProvider(BasicProvider):
         udata = self.aes_dec(request.GET["crypt"])
         data = {}
         for kv in udata.split("&"):
-            k, v = kv.split("=")
+            k, v = kv.split("=", 1)
             data[k] = v
         success_url = payment.get_success_url()
         if payment.status == PaymentStatus.WAITING:
