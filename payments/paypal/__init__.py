@@ -288,12 +288,17 @@ class PaypalProvider(BasicProvider):
         failure_url = payment.get_failure_url()
         if "token" not in request.GET:
             return HttpResponseForbidden("FAILED")
+        if payment.status in (
+            PaymentStatus.CONFIRMED,
+            PaymentStatus.PREAUTH,
+            PaymentStatus.REFUNDED,
+        ):
+            # Already executed: the user is just revisiting the return URL.
+            return redirect(success_url)
         payer_id = request.GET.get("PayerID")
         if not payer_id:
-            if payment.status != PaymentStatus.CONFIRMED:
-                payment.change_status(PaymentStatus.REJECTED)
-                return redirect(failure_url)
-            return redirect(success_url)
+            payment.change_status(PaymentStatus.REJECTED)
+            return redirect(failure_url)
         try:
             executed_payment = self.execute_payment(payment, payer_id)
         except PaymentError:
