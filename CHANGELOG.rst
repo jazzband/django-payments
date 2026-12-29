@@ -7,6 +7,11 @@ releases, in reverse chronological order.
 Unreleased
 ----------
 
+- The remaining hard-coded form messages are now marked for translation: the
+  "Proceed with Payment" button of ``payments/payment_form.html``, the expiry
+  date errors of ``CreditCardExpiryField``, the "Internal PayPal error"
+  message and the choices and validation error of the dummy provider's form.
+  The bundled catalogs do not include translations for these messages yet.
 - Stripe: a redelivered ``checkout.session.completed`` webhook no longer
   confirms the payment again. Only a payment that is still ``waiting`` or
   ``input`` is confirmed, so ``status_changed`` is not sent twice and a
