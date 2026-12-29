@@ -17,6 +17,15 @@ Unreleased
 - ``stripe>=15.0.1`` is now required, and support for older versions was
   dropped due to incompatible APIs. This only requires intervention if
   the ``stripe`` module is also being used directly.
+- Add an optional interface for charging stored payment instruments
+  server-side (recurring payments), see ``docs/payment_instruments.rst``:
+  ``BasePayment.charge_payment_instrument()``, the ``BasePayment`` hooks
+  ``should_store_payment_instrument()``, ``get_payment_instrument_token()``,
+  ``set_payment_instrument_token()`` and
+  ``invalidate_payment_instrument_token()``, the provider methods
+  ``BasicProvider.charge_payment_instrument()`` and
+  ``revoke_payment_instrument()``, and the exceptions
+  ``MissingPaymentInstrument`` and ``PaymentInstrumentRevoked``.
 
 v4.1.0
 ------
