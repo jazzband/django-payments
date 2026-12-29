@@ -174,6 +174,8 @@ Charging and revoking
     # (retry that later if the provider is unavailable).
     instrument.revoked = True
     instrument.save(update_fields=["revoked"])
-    provider_factory(instrument.variant).revoke_payment_instrument(instrument.token)
+    provider_factory(instrument.variant, previous_payment).revoke_payment_instrument(
+        instrument.token
+    )
 
 ``DummyProvider`` implements the charge for testing.

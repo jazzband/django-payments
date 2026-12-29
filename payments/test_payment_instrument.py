@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import pytest
 from django.db import connection
+from django.db import models
 from django.template import Context
 from django.template import Template
 from django.test import override_settings
@@ -32,7 +33,34 @@ class PaymentWithInstrument(BasePayment):
         return "stored-token"
 
 
+class PaymentWithReverseInstrument(BasePayment):
+    instrument: ReverseInstrument
+
+    class Meta:
+        app_label = "payments"
+
+    def get_payment_instrument_token(self) -> str | None:
+        return self.instrument.token or None
+
+
+class ReverseInstrument(models.Model):
+    payment = models.OneToOneField(
+        PaymentWithReverseInstrument,
+        on_delete=models.CASCADE,
+        related_name="instrument",
+    )
+    token = models.CharField(max_length=50)
+
+    class Meta:
+        app_label = "payments"
+
+    def __str__(self) -> str:
+        return self.token
+
+
 class PaymentWithHookOverrides(BasePayment):
+    calls: list[str]
+
     class Meta:
         app_label = "test_payment_instrument"
 
@@ -151,6 +179,23 @@ def test_charge_reloads_deferred_fields_from_the_write_database(
 
     payment.refresh_from_db()
     assert payment.status == PaymentStatus.CONFIRMED
+
+
+def test_charge_reloads_a_cached_reverse_instrument(
+    payment_table, transactional_db
+) -> None:
+    created = PaymentWithReverseInstrument.objects.create(
+        variant="default", total=Decimal("20.00")
+    )
+    ReverseInstrument.objects.create(payment=created, token="stored-token")
+    payment = PaymentWithReverseInstrument.objects.select_related("instrument").get()
+    ReverseInstrument.objects.update(token="")
+
+    with pytest.raises(MissingPaymentInstrument):
+        payment.charge_payment_instrument()
+
+    created.refresh_from_db()
+    assert created.status == PaymentStatus.WAITING
 
 
 def test_charge_refuses_an_unsaved_payment(payment_table, transactional_db) -> None:

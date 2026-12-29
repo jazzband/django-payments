@@ -215,10 +215,10 @@ class BasePayment(models.Model):
         """
         if self._state.adding:
             raise ValueError("Only saved payments can be charged.")
-        self.refresh_from_db(
-            using=router.db_for_write(type(self), instance=self),
-            fields=[field.attname for field in self._meta.concrete_fields],
-        )
+        db = router.db_for_write(type(self), instance=self)
+        self.refresh_from_db(using=db)
+        if deferred := self.get_deferred_fields():
+            self.refresh_from_db(using=db, fields=list(deferred))
         if (
             self.status != PaymentStatus.WAITING
             or self.transaction_id
