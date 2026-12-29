@@ -7,6 +7,8 @@ releases, in reverse chronological order.
 Unreleased
 ----------
 
+- Sofort: treat an aborted transaction (``transaction_details`` is ``None``)
+  as a failed payment instead of raising ``TypeError`` (#326).
 - Stripe: a redelivered ``checkout.session.completed`` webhook no longer
   confirms the payment again. Only a payment that is still ``waiting`` or
   ``input`` is confirmed, so ``status_changed`` is not sent twice and a

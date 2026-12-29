@@ -94,8 +94,8 @@ class SofortProvider(BasicProvider):
             # If there is a transaction and status returned,
             # the payment was successful
             doc["transactions"]["transaction_details"]["status"]
-        except KeyError:
-            # Payment Failed
+        except (KeyError, TypeError):
+            # Payment Failed (missing transaction or aborted transaction)
             payment.change_status(PaymentStatus.REJECTED)
             return redirect(payment.get_failure_url())
         else:
