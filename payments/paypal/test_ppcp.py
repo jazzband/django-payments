@@ -501,17 +501,6 @@ class PaypalPPCPProviderTests(PPCPTestCase):
         with pytest.raises(PaymentError):
             self.provider.get_form(self.payment)
 
-    def test_process_data_incomplete_capture_rejects(self):
-        self.payment.extra_data = json.dumps({"ppcp_order": CREATE_ORDER_RESPONSE})
-        self._mock_api(self.provider, [{"id": ORDER_ID, "status": "PENDING"}])
-        request = self.factory.get(
-            self.payment.get_process_url(),
-            {"token": ORDER_ID, "PayerID": "PAYER123"},
-        )
-        response = self.provider.process_data(self.payment, request)
-        assert self.payment.status == PaymentStatus.REJECTED
-        assert response.url == self.payment.get_failure_url()
-
     def test_process_data_capture_without_capture_object_fails(self):
         self.payment.extra_data = json.dumps({"ppcp_order": CREATE_ORDER_RESPONSE})
         self._mock_api(
@@ -615,14 +604,6 @@ class PaypalPPCPProviderTests(PPCPTestCase):
         self._mock_api(self.vault_provider, requests.HTTPError("boom"))
         self.vault_provider.charge_payment_instrument(self.payment)
         assert self.payment.status == PaymentStatus.ERROR
-
-    def test_charge_payment_instrument_incomplete_capture_rejects(self):
-        self.payment.instrument_token = VAULT_ID
-        created = {"id": ORDER_ID, "status": "CREATED"}
-        still_pending = {"id": ORDER_ID, "status": "PENDING"}
-        self._mock_api(self.vault_provider, [created, still_pending])
-        self.vault_provider.charge_payment_instrument(self.payment)
-        assert self.payment.status == PaymentStatus.REJECTED
 
     def test_charge_payment_instrument_without_fee_breakdown_confirms(self):
         response_without_fee = capture_response()
@@ -1046,8 +1027,9 @@ class CaptureWebhookTests(PPCPTestCase):
         assert self.payment.status == PaymentStatus.REFUNDED
 
     def test_partial_refund_only_records(self):
-        self.payment.status = PaymentStatus.CONFIRMED
-        self.payment.captured_amount = self.payment.total
+        PaymentStub.objects.filter(pk=self.payment.pk).update(
+            status=PaymentStatus.CONFIRMED, captured_amount=self.payment.total
+        )
         refund = {"id": "REFUND-2", "amount": {"currency_code": "USD", "value": "1.00"}}
 
         new_status = self.provider.apply_refund_webhook(self.payment, refund)
@@ -1658,3 +1640,249 @@ class RefundTests(PPCPTestCase):
 
         keys = [call.kwargs["request_id"] for call in api.call_args_list]
         assert keys[0] == keys[1]
+
+
+class ResumedRenewalTests(PPCPTestCase):
+    """A renewal interrupted after PayPal created its order (worker killed,
+    deploy) is retried on the same row and must not charge again."""
+
+    def setUp(self):
+        super().setUp()
+        self.payment.instrument_token = VAULT_ID
+        self.vault_provider.api_get = MagicMock()
+
+    def _interrupted(self, order):
+        self.payment.extra_data = json.dumps(
+            {"ppcp_order": order, "ppcp_capture": order}
+        )
+        self.payment.save(update_fields=["extra_data"])
+
+    def test_books_the_capture_of_the_saved_order(self):
+        self._interrupted(capture_response())
+        self.vault_provider.api_get.return_value = capture_response()
+        api = self._mock_api(self.vault_provider, [])
+
+        self._charge()
+
+        api.assert_not_called()
+        self.vault_provider.api_get.assert_called_once_with(
+            f"{self.vault_provider.orders_url}/{ORDER_ID}"
+        )
+        assert self.payment.persisted["status"] == PaymentStatus.CONFIRMED
+        assert self.payment.persisted["transaction_id"] == CAPTURE_ID
+
+    def test_captures_a_saved_order_that_was_not_captured(self):
+        created = {"id": ORDER_ID, "status": "CREATED"}
+        self._interrupted(created)
+        self.vault_provider.api_get.return_value = created
+        api = self._mock_api(self.vault_provider, [capture_response()])
+
+        self._charge()
+
+        assert api.call_args.args[0].endswith(f"/{ORDER_ID}/capture")
+        assert (
+            api.call_args.kwargs["request_id"] == f"renew-capture-{self.payment.token}"
+        )
+        assert self.payment.persisted["status"] == PaymentStatus.CONFIRMED
+
+    def test_unreadable_saved_order_is_an_unknown_outcome(self):
+        self._interrupted(capture_response())
+        self.vault_provider.api_get.side_effect = requests.Timeout("read timed out")
+        api = self._mock_api(self.vault_provider, [])
+
+        self._charge()
+
+        api.assert_not_called()
+        assert self.payment.persisted["status"] == PaymentStatus.ERROR
+
+
+class AsyncCaptureTests(PPCPTestCase):
+    """PayPal answers a capture with 202 while it is still processing."""
+
+    def _return(self, *responses):
+        self.payment.extra_data = json.dumps({"ppcp_order": CREATE_ORDER_RESPONSE})
+        self.payment.save(update_fields=["extra_data"])
+        self._mock_api(self.provider, list(responses))
+        request = self.factory.get(
+            self.payment.get_process_url(),
+            {"token": ORDER_ID, "PayerID": "PAYER123"},
+        )
+        return self.provider.process_data(self.payment, request)
+
+    def test_checkout_capture_in_progress_stays_waiting(self):
+        response = self._return({"id": ORDER_ID, "status": "APPROVED"})
+
+        assert response.url == self.payment.get_success_url()
+        assert self.payment.persisted["status"] == PaymentStatus.WAITING
+        assert "ppcp_capture" in json.loads(self.payment.persisted["extra_data"])
+
+    def test_pending_capture_of_an_unfinished_order_stays_waiting(self):
+        response = self._return(
+            dict(self._pending_capture_response(), status="APPROVED")
+        )
+
+        assert response.url == self.payment.get_success_url()
+        assert self.payment.persisted["status"] == PaymentStatus.WAITING
+        assert self.payment.persisted["transaction_id"] == CAPTURE_ID
+
+    def test_voided_checkout_order_rejects(self):
+        response = self._return({"id": ORDER_ID, "status": "VOIDED"})
+
+        assert response.url == self.payment.get_failure_url()
+        assert self.payment.persisted["status"] == PaymentStatus.REJECTED
+
+    def test_renewal_capture_in_progress_stays_waiting(self):
+        self.payment.instrument_token = VAULT_ID
+        created = {"id": ORDER_ID, "status": "CREATED"}
+        self._mock_api(
+            self.vault_provider, [created, {"id": ORDER_ID, "status": "APPROVED"}]
+        )
+
+        self.vault_provider.charge_payment_instrument(self.payment)
+
+        assert self.payment.persisted["status"] == PaymentStatus.WAITING
+        assert self.payment.persisted["transaction_id"] == ""
+
+    def test_voided_renewal_order_rejects(self):
+        self.payment.instrument_token = VAULT_ID
+        created = {"id": ORDER_ID, "status": "CREATED"}
+        self._mock_api(
+            self.vault_provider, [created, {"id": ORDER_ID, "status": "VOIDED"}]
+        )
+
+        self.vault_provider.charge_payment_instrument(self.payment)
+
+        assert self.payment.persisted["status"] == PaymentStatus.REJECTED
+
+
+class RenewalDeclineTests(PPCPTestCase):
+    def setUp(self):
+        super().setUp()
+        self.payment.instrument_token = VAULT_ID
+
+    def test_declined_order_rejects(self):
+        for issue in ("PAYER_CANNOT_PAY", "INSTRUMENT_DECLINED"):
+            with self.subTest(issue=issue):
+                self.payment = make_payment()
+                self.payment.instrument_token = VAULT_ID
+                self._mock_api(self.vault_provider, http_error(422, [{"issue": issue}]))
+
+                self.vault_provider.charge_payment_instrument(self.payment)
+
+                assert self.payment.persisted["status"] == PaymentStatus.REJECTED
+                assert self.payment.instrument_token == VAULT_ID
+
+    def test_declined_capture_step_rejects(self):
+        created = {"id": ORDER_ID, "status": "CREATED"}
+        self._mock_api(
+            self.vault_provider,
+            [created, http_error(422, [{"issue": "TRANSACTION_REFUSED"}])],
+        )
+
+        self.vault_provider.charge_payment_instrument(self.payment)
+
+        assert self.payment.persisted["status"] == PaymentStatus.REJECTED
+
+    def test_422_without_a_json_body_stays_an_error(self):
+        error = http_error(422)
+        error.response.json.side_effect = ValueError("not JSON")
+        self._mock_api(self.vault_provider, error)
+
+        self.vault_provider.charge_payment_instrument(self.payment)
+
+        assert self.payment.persisted["status"] == PaymentStatus.ERROR
+
+    def test_unclassified_422_stays_an_error(self):
+        self._mock_api(
+            self.vault_provider, http_error(422, [{"issue": "DUPLICATE_INVOICE_ID"}])
+        )
+
+        self.vault_provider.charge_payment_instrument(self.payment)
+
+        assert self.payment.persisted["status"] == PaymentStatus.ERROR
+
+
+class PendingRefundTests(PPCPTestCase):
+    def setUp(self):
+        super().setUp()
+        PaymentStub.objects.filter(pk=self.payment.pk).update(
+            status=PaymentStatus.CONFIRMED,
+            transaction_id=CAPTURE_ID,
+            captured_amount=self.payment.total,
+        )
+        self.payment.refresh_from_db()
+
+    def _refund_pending(self, amount):
+        self._mock_api(self.provider, [{"id": "REFUND-6", "status": "PENDING"}])
+        with patch("payments.models.provider_factory", return_value=self.provider):
+            self.payment.refund(amount)
+
+    def _webhook(self, value):
+        refund = {
+            "id": "REFUND-6",
+            "status": "COMPLETED",
+            "amount": {"currency_code": "USD", "value": value},
+        }
+        return self.provider.apply_refund_webhook(self.payment, refund)
+
+    def test_partial_refund_is_deducted_by_its_webhook(self):
+        self._refund_pending(Decimal("5.00"))
+
+        assert self._webhook("5.00") is None
+        assert self._webhook("5.00") is None
+
+        assert self.payment.persisted["captured_amount"] == Decimal("9.31")
+        assert self.payment.persisted["status"] == PaymentStatus.CONFIRMED
+
+    def test_redelivered_webhook_on_a_stale_instance_deducts_once(self):
+        self._refund_pending(Decimal("5.00"))
+        stale = PaymentStub.objects.get(pk=self.payment.pk)
+
+        self._webhook("5.00")
+        refund = {"id": "REFUND-6", "amount": {"currency_code": "USD", "value": "5.00"}}
+        assert self.provider.apply_refund_webhook(stale, refund) is None
+
+        assert self.payment.persisted["captured_amount"] == Decimal("9.31")
+
+    def test_full_refund_is_booked_by_its_webhook(self):
+        self._refund_pending(None)
+
+        assert self._webhook("14.31") == PaymentStatus.REFUNDED
+        assert self.payment.persisted["captured_amount"] == Decimal(0)
+
+
+class VaultStatusTests(PPCPTestCase):
+    def test_vault_token_not_created_yet_is_logged(self):
+        self.payment.extra_data = json.dumps({"ppcp_order": CREATE_ORDER_RESPONSE})
+        response = capture_response(vault=VAULT_ID)
+        response["payment_source"]["paypal"]["attributes"]["vault"]["status"] = (
+            "APPROVED"
+        )
+        self._mock_api(self.vault_provider, [response])
+        request = self.factory.get(
+            self.payment.get_process_url(),
+            {"token": ORDER_ID, "PayerID": "PAYER123"},
+        )
+
+        with self.assertLogs("payments.paypal.ppcp", "WARNING") as logs:
+            self.vault_provider.process_data(self.payment, request)
+
+        assert self.payment.persisted["status"] == PaymentStatus.CONFIRMED
+        assert self.payment.instrument_token_calls == []
+        assert any("APPROVED" in line for line in logs.output)
+
+
+class ConcurrentCheckoutTests(PPCPTestCase):
+    def test_get_form_never_demotes_a_payment_settled_meanwhile(self):
+        self.payment.extra_data = json.dumps({"ppcp_order": CREATE_ORDER_RESPONSE})
+        self.payment.save(update_fields=["extra_data"])
+        PaymentStub.objects.filter(pk=self.payment.pk).update(
+            status=PaymentStatus.CONFIRMED, transaction_id=CAPTURE_ID
+        )
+        self._mock_api(self.provider, [])
+
+        with pytest.raises(RedirectNeeded) as cm:
+            self.provider.get_form(self.payment)
+
+        assert str(cm.value) == self.payment.get_success_url()
+        assert self.payment.persisted["status"] == PaymentStatus.CONFIRMED

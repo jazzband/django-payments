@@ -207,6 +207,15 @@ processed by the provider that created it. Differences:
 * A ``DECLINED`` or ``FAILED`` capture rejects the payment; a capture of
   another amount or currency than the payment's keeps it ``WAITING`` and is
   logged at error level.
+* An order PayPal is still capturing (HTTP 202, no capture yet) keeps the
+  payment ``WAITING`` until its capture webhook; only a ``VOIDED`` order
+  rejects it.
+* A renewal PayPal declines (422, e.g. ``INSTRUMENT_DECLINED``) is
+  ``REJECTED``. Calling ``charge_payment_instrument()`` again on a ``WAITING``
+  payment whose order was already created settles that order instead of
+  creating another.
+* A vault status other than ``VAULTED`` (the token is created later) stores
+  no token and is logged.
 * ``get_form()`` of a confirmed or refunded payment redirects to its success
   URL and leaves the payment as it is.
 

@@ -61,6 +61,11 @@ UNPAYABLE_ISSUES = frozenset(
         "TRANSACTION_REFUSED",
     }
 )
+# 422 issues that decline a renewal: no buyer is there to choose another
+# funding source.
+RENEWAL_DECLINE_ISSUES = UNPAYABLE_ISSUES | {"INSTRUMENT_DECLINED"}
+# Order statuses a capture call can still complete.
+CAPTURABLE_ORDER_STATUSES = frozenset({"CREATED", "SAVED", "APPROVED"})
 
 
 class PaypalPPCPProvider(BasicProvider):
@@ -228,7 +233,18 @@ class PaypalPPCPProvider(BasicProvider):
             raise PaymentError(
                 f"PayPal order {order_data.get('id')} has no approval link"
             )
-        payment.change_status(PaymentStatus.WAITING)
+        model = type(payment)
+        with self._atomic(payment):
+            current = (
+                model._default_manager.using(router.db_for_write(model))
+                .select_for_update()
+                .values_list("status", flat=True)
+                .get(pk=payment.pk)
+            )
+            if current in SETTLED_STATUSES:
+                # The buyer's return or a webhook settled it meanwhile.
+                raise RedirectNeeded(payment.get_success_url())
+            payment.change_status(PaymentStatus.WAITING)
         raise RedirectNeeded(approve_url)
 
     def create_order(self, payment) -> dict:
@@ -378,7 +394,7 @@ class PaypalPPCPProvider(BasicProvider):
         if response.status_code != 422:
             raise error
         body = response.json()
-        issues = {d.get("issue") for d in body.get("details", [])}
+        issues = self._issues(response)
         message = f"PayPal refused capture: {', '.join(sorted(issues))}"
         if issues & BUYER_ACTION_ISSUES:
             attempt = self._get_attr(payment, "ppcp_capture_attempt") or 0
@@ -398,13 +414,17 @@ class PaypalPPCPProvider(BasicProvider):
         raise error
 
     def _apply_capture_result(self, payment, capture_data):
-        if capture_data.get("status") != "COMPLETED":
+        if self._find_capture(capture_data) is None and (
+            capture_data.get("status") != "COMPLETED"
+        ):
             payment.save(update_fields=["extra_data"])
+            status = self._uncaptured_order_status(capture_data)
             payment.change_status(
-                PaymentStatus.REJECTED,
-                f"PayPal order status: {capture_data.get('status')}",
+                status, f"PayPal order status: {capture_data.get('status')}"
             )
-            return redirect(payment.get_failure_url())
+            if status == PaymentStatus.REJECTED:
+                return redirect(payment.get_failure_url())
+            return redirect(payment.get_success_url())
 
         capture = self._extract_capture(capture_data)
         if capture.get("status") in UNSETTLEABLE_CAPTURE_STATUSES:
@@ -440,6 +460,25 @@ class PaypalPPCPProvider(BasicProvider):
         return redirect(payment.get_success_url())
 
     @staticmethod
+    def _lock_row(payment) -> None:
+        """Lock the payment's row until the surrounding transaction ends."""
+        model = type(payment)
+        model._default_manager.using(
+            router.db_for_write(model)
+        ).select_for_update().only("pk").get(pk=payment.pk)
+
+    @staticmethod
+    def _uncaptured_order_status(order_data) -> str:
+        """Status of a payment whose order has no capture after capturing.
+
+        PayPal answers 202 while it still processes the capture; its webhook
+        settles the payment then. Only a voided order is final.
+        """
+        if order_data.get("status") == "VOIDED":
+            return PaymentStatus.REJECTED
+        return PaymentStatus.WAITING
+
+    @staticmethod
     def _atomic(payment):
         """One transaction for a capture's claim, booking and status change.
 
@@ -457,8 +496,17 @@ class PaypalPPCPProvider(BasicProvider):
             .get("attributes", {})
             .get("vault", {})
         )
-        if self._stores_instrument(payment) and vault_data.get("status") == "VAULTED":
+        if not self._stores_instrument(payment) or not vault_data:
+            return None
+        if vault_data.get("status") == "VAULTED":
             return vault_data["id"]
+        logger.warning(
+            "PayPal order %s of payment %s has vault status %s; no payment token"
+            " is stored for it",
+            capture_data.get("id"),
+            payment.pk,
+            vault_data.get("status"),
+        )
         return None
 
     @staticmethod
@@ -653,7 +701,17 @@ class PaypalPPCPProvider(BasicProvider):
         REFUNDED; a partial refund is recorded and logged for a human,
         because the payment model has no partial-refund state to move to.
         A refund of another capture than the booked one changes nothing.
+        A refund ``payment.refund()`` left pending is deducted once.
         """
+        with self._atomic(payment):
+            # Redeliveries race; each one books against the saved row.
+            self._lock_row(payment)
+            payment.refresh_from_db(
+                fields=["status", "transaction_id", "captured_amount", "extra_data"]
+            )
+            return self._apply_refund(payment, refund)
+
+    def _apply_refund(self, payment, refund) -> str | None:
         self._set_attr(payment, "ppcp_refund_webhook", refund)
         payment.save(update_fields=["extra_data"])
         refunded_capture = self._refunded_capture_id(refund)
@@ -674,6 +732,10 @@ class PaypalPPCPProvider(BasicProvider):
 
         amount = refund.get("amount", {}).get("value")
         refunded = Decimal(amount) if amount is not None else None
+        if refunded is not None and refund.get("id") in (
+            self._get_attr(payment, "ppcp_pending_refund_ids") or []
+        ):
+            return self._book_pending_refund(payment, refund.get("id"), refunded)
 
         if refunded is not None and refunded < payment.captured_amount:
             logger.warning(
@@ -687,6 +749,21 @@ class PaypalPPCPProvider(BasicProvider):
 
         payment.captured_amount = Decimal(0)
         payment.save(update_fields=["captured_amount"])
+        payment.change_status(PaymentStatus.REFUNDED, "Refunded at PayPal")
+        return PaymentStatus.REFUNDED
+
+    def _book_pending_refund(self, payment, refund_id, refunded) -> str | None:
+        """Deduct a refund ``payment.refund()`` left pending."""
+        pending = self._get_attr(payment, "ppcp_pending_refund_ids")
+        own_refunds = self._get_attr(payment, "ppcp_refund_ids") or []
+        self._set_attr(
+            payment, "ppcp_pending_refund_ids", [i for i in pending if i != refund_id]
+        )
+        self._set_attr(payment, "ppcp_refund_ids", [*own_refunds, refund_id])
+        payment.captured_amount -= refunded
+        payment.save(update_fields=["captured_amount", "extra_data"])
+        if payment.captured_amount > 0:
+            return None
         payment.change_status(PaymentStatus.REFUNDED, "Refunded at PayPal")
         return PaymentStatus.REFUNDED
 
@@ -723,16 +800,35 @@ class PaypalPPCPProvider(BasicProvider):
         response = getattr(error, "response", None)
         if response is None:
             return False
+        issues = PaypalPPCPProvider._issues(response)
+        if issues:
+            logger.warning(
+                "PayPal renewal error %s, issues: %s",
+                response.status_code,
+                sorted(issues),
+            )
+        return response.status_code == 404 and bool(TOKEN_GONE_ISSUES & issues)
+
+    @staticmethod
+    def _issues(response: requests.Response) -> set[str]:
+        """The ``details[].issue`` codes of a PayPal error response."""
         try:
             details = response.json().get("details", [])
         except ValueError:
             details = []
-        issues = [d.get("issue") for d in details if isinstance(d, dict)]
-        if issues:
-            logger.warning(
-                "PayPal renewal error %s, issues: %s", response.status_code, issues
-            )
-        return response.status_code == 404 and bool(TOKEN_GONE_ISSUES & set(issues))
+        return {d["issue"] for d in details if isinstance(d, dict) and "issue" in d}
+
+    @classmethod
+    def _renewal_failure_status(cls, error: requests.RequestException) -> str:
+        """REJECTED when PayPal declined the renewal, else ERROR (unknown)."""
+        response = getattr(error, "response", None)
+        if (
+            response is not None
+            and response.status_code == 422
+            and cls._issues(response) & RENEWAL_DECLINE_ISSUES
+        ):
+            return PaymentStatus.REJECTED
+        return PaymentStatus.ERROR
 
     def get_renewal_payment_source(self, payment, token) -> dict:
         """The ``payment_source`` of a renewal order charging ``token``.
@@ -763,35 +859,53 @@ class PaypalPPCPProvider(BasicProvider):
                 payment, PaymentStatus.ERROR, f"PayPal renewal failed: {e}"
             )
             return
-        try:
-            order_data = self.api_post(
-                self.orders_url,
-                body,
-                request_id=self.renewal_request_id(payment, "order"),
-            )
-        except requests.HTTPError as e:
-            if self._is_token_gone(e):
+        saved_order = self._get_attr(payment, "ppcp_order")
+        if saved_order:
+            # An earlier call on this row created the order and was cut off:
+            # settle that order instead of creating (and charging) another.
+            try:
+                order_data = self.api_get(f"{self.orders_url}/{saved_order['id']}")
+            except requests.RequestException as e:
                 self._fail_renewal(
                     payment,
                     PaymentStatus.ERROR,
-                    "PayPal payment method no longer available",
+                    f"PayPal renewal outcome unknown: {e}",
                 )
-                payment.invalidate_payment_instrument_token()
-                raise PaymentInstrumentRevoked(
-                    f"PayPal vault token for payment {payment.pk} no longer exists"
-                ) from e
-            self._fail_renewal(
-                payment, PaymentStatus.ERROR, f"PayPal renewal failed: {e}"
-            )
-            return
-        except requests.RequestException as e:
-            self._fail_renewal(
-                payment, PaymentStatus.ERROR, f"PayPal renewal outcome unknown: {e}"
-            )
-            return
-        self._set_attr(payment, "ppcp_order", order_data)
-        payment.save(update_fields=["extra_data"])
-        if order_data.get("status") != "COMPLETED":
+                return
+        else:
+            try:
+                order_data = self.api_post(
+                    self.orders_url,
+                    body,
+                    request_id=self.renewal_request_id(payment, "order"),
+                )
+            except requests.HTTPError as e:
+                if self._is_token_gone(e):
+                    self._fail_renewal(
+                        payment,
+                        PaymentStatus.ERROR,
+                        "PayPal payment method no longer available",
+                    )
+                    payment.invalidate_payment_instrument_token()
+                    raise PaymentInstrumentRevoked(
+                        f"PayPal vault token for payment {payment.pk} no longer exists"
+                    ) from e
+                self._fail_renewal(
+                    payment,
+                    self._renewal_failure_status(e),
+                    f"PayPal renewal failed: {e}",
+                )
+                return
+            except requests.RequestException as e:
+                self._fail_renewal(
+                    payment,
+                    PaymentStatus.ERROR,
+                    f"PayPal renewal outcome unknown: {e}",
+                )
+                return
+            self._set_attr(payment, "ppcp_order", order_data)
+            payment.save(update_fields=["extra_data"])
+        if order_data.get("status") in CAPTURABLE_ORDER_STATUSES:
             # Some accounts return CREATED and need an explicit capture step.
             try:
                 order_data = self.api_post(
@@ -800,15 +914,19 @@ class PaypalPPCPProvider(BasicProvider):
                 )
             except requests.RequestException as e:
                 self._fail_renewal(
-                    payment, PaymentStatus.ERROR, f"PayPal renewal capture failed: {e}"
+                    payment,
+                    self._renewal_failure_status(e),
+                    f"PayPal renewal capture failed: {e}",
                 )
                 return
         self._set_attr(payment, "ppcp_capture", order_data)
         payment.save(update_fields=["extra_data"])
-        if order_data.get("status") != "COMPLETED":
+        if self._find_capture(order_data) is None and (
+            order_data.get("status") != "COMPLETED"
+        ):
             self._fail_renewal(
                 payment,
-                PaymentStatus.REJECTED,
+                self._uncaptured_order_status(order_data),
                 f"PayPal renewal order status: {order_data.get('status')}",
             )
             return
@@ -820,13 +938,10 @@ class PaypalPPCPProvider(BasicProvider):
                 f"PayPal capture {capture.get('status')}",
             )
             return
-        model = type(payment)
         with self._atomic(payment):
             # The webhook takes the same lock: claim, booking and status
             # change commit together.
-            model._default_manager.using(
-                router.db_for_write(model)
-            ).select_for_update().only("pk").get(pk=payment.pk)
+            self._lock_row(payment)
             if not self._claim_capture(payment, capture.get("id", "")):
                 return
             if capture.get("status") != "COMPLETED":
@@ -905,11 +1020,14 @@ class PaypalPPCPProvider(BasicProvider):
         )
         self._set_attr(payment, "ppcp_refund", refund_data)
         status = refund_data.get("status")
-        if status == "COMPLETED":
-            own_refunds = self._get_attr(payment, "ppcp_refund_ids") or []
-            self._set_attr(
-                payment, "ppcp_refund_ids", [*own_refunds, refund_data.get("id")]
+        if status in ("COMPLETED", "PENDING"):
+            key = (
+                "ppcp_refund_ids"
+                if status == "COMPLETED"
+                else "ppcp_pending_refund_ids"
             )
+            refund_ids = self._get_attr(payment, key) or []
+            self._set_attr(payment, key, [*refund_ids, refund_data.get("id")])
         payment.save(update_fields=["extra_data"])
         if status == "PENDING":
             logger.warning(
