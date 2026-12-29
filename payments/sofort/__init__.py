@@ -96,6 +96,7 @@ class SofortProvider(BasicProvider):
             doc["transactions"]["transaction_details"]["status"]
         except KeyError:
             # Payment Failed
+            payment.save(update_fields=["transaction_id"])
             payment.change_status(PaymentStatus.REJECTED)
             return redirect(payment.get_failure_url())
         else:

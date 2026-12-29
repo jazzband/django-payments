@@ -98,6 +98,10 @@ def test_provider_raises_redirect_needed_on_success(
     assert payment.status == PaymentStatus.CONFIRMED
     assert payment.captured_amount == payment.total
     assert payment.transaction_id == transaction_id
+    payment.save.assert_any_call(update_fields=["transaction_id", "extra_data"])
+    payment.save.assert_any_call(
+        update_fields=["captured_amount", "fraud_status", "fraud_message"]
+    )
 
 
 @patch.object(CyberSourceProvider, "_make_request")
@@ -112,6 +116,7 @@ def test_provider_returns_form_on_3d_secure(
     form = prov.get_form(payment=payment, data=PROCESS_DATA)
     assert payment.status == PaymentStatus.WAITING
     assert "PaReq" in form.fields
+    payment.save.assert_any_call(update_fields=["transaction_id", "extra_data"])
 
 
 @patch.object(CyberSourceProvider, "_make_request")
@@ -152,6 +157,23 @@ def test_provider_captures_payment(
     mocked_request.return_value = response
     prov.capture(payment)
     assert payment.status == PaymentStatus.CONFIRMED
+    payment.save.assert_any_call(update_fields=["extra_data"])
+
+
+@patch.object(CyberSourceProvider, "_make_request")
+def test_provider_captures_payment_accepted(
+    mocked_request: MagicMock,
+    provider: tuple[Payment, CyberSourceProvider],
+) -> None:
+    payment, prov = provider
+    transaction_id = 1234
+    response = MagicMock()
+    response.requestID = transaction_id
+    response.reasonCode = ACCEPTED
+    mocked_request.return_value = response
+    prov.capture(payment)
+    assert payment.transaction_id == transaction_id
+    payment.save.assert_any_call(update_fields=["transaction_id", "extra_data"])
 
 
 @patch.object(CyberSourceProvider, "_make_request")
@@ -216,6 +238,10 @@ def test_provider_redirects_on_success_captured_payment(
     assert payment.status == PaymentStatus.CONFIRMED
     assert payment.captured_amount == payment.total
     assert payment.transaction_id == transaction_id
+    payment.save.assert_any_call(update_fields=["transaction_id", "extra_data"])
+    payment.save.assert_any_call(
+        update_fields=["captured_amount", "fraud_status", "fraud_message"]
+    )
 
 
 @patch("payments.cybersource.redirect")
@@ -254,6 +280,8 @@ def test_provider_redirects_on_success_preauth_payment(
     assert payment.status == PaymentStatus.PREAUTH
     assert payment.captured_amount == 0
     assert payment.transaction_id == transaction_id
+    payment.save.assert_any_call(update_fields=["transaction_id", "extra_data"])
+    payment.save.assert_any_call(update_fields=["fraud_status", "fraud_message"])
 
 
 @patch("payments.cybersource.redirect")

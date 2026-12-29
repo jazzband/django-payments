@@ -114,6 +114,7 @@ def test_provider_redirects_on_failure(
     assert payment.status == PaymentStatus.REJECTED
     assert payment.captured_amount == 0
     assert payment.transaction_id == transaction_id
+    payment.save.assert_any_call(update_fields=["transaction_id"])
 
 
 @patch("xmltodict.parse")

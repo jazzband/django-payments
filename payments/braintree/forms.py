@@ -65,4 +65,5 @@ class BraintreePaymentForm(CreditCardPaymentFormWithName):
         braintree.Transaction.submit_for_settlement(self.transaction_id)
         self.payment.transaction_id = self.transaction_id
         self.payment.captured_amount = self.payment.total
+        self.payment.save(update_fields=["transaction_id", "captured_amount"])
         self.payment.change_status(PaymentStatus.CONFIRMED)

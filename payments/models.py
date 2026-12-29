@@ -208,6 +208,7 @@ class BasePayment(models.Model):
         amount = provider.capture(self, amount)
         if amount:
             self.captured_amount = amount
+            self.save(update_fields=["captured_amount"])
             self.change_status(PaymentStatus.CONFIRMED)
 
     def release(self) -> None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 from decimal import Decimal
 from unittest.mock import MagicMock
 from unittest.mock import NonCallableMock
+from unittest.mock import call
 from unittest.mock import patch
 
 import pytest
@@ -67,13 +68,17 @@ def test_capture_with_wrong_status() -> None:
 @patch("payments.dummy.DummyProvider.capture")
 def test_capture_preauth_successfully(mocked_capture_method: MagicMock) -> None:
     amount = Decimal(20)
-    with patch.object(BasePayment, "save"):
+    with patch.object(BasePayment, "save") as mocked_save:
         mocked_capture_method.return_value = amount
         payment = Payment(variant="default", status=PaymentStatus.PREAUTH)
         payment.capture(amount)
 
         assert payment.status == PaymentStatus.CONFIRMED
         assert payment.captured_amount == amount
+        assert mocked_save.call_args_list == [
+            call(update_fields=["captured_amount"]),
+            call(update_fields=["status", "message"]),
+        ]
     assert mocked_capture_method.call_count == 1
 
 

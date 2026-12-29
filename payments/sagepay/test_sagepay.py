@@ -59,6 +59,7 @@ def test_provider_raises_redirect_needed_on_success(
         provider.process_data(payment, MagicMock())
         assert payment.status == PaymentStatus.CONFIRMED
         assert payment.captured_amount == payment.total
+        payment.save.assert_any_call(update_fields=["captured_amount"])
 
 
 @patch("payments.sagepay.redirect")
