@@ -33,6 +33,7 @@ Contents:
    usage.rst
    refund.rst
    preauth.rst
+   payment_instruments.rst
    webhooks.rst
    api.rst
    changelog.rst

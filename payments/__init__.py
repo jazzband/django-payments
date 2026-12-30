@@ -79,6 +79,14 @@ class PaymentError(Exception):
         self.gateway_message = gateway_message
 
 
+class MissingPaymentInstrument(PaymentError):
+    """The payment has no stored payment method that may be charged."""
+
+
+class PaymentInstrumentRevoked(PaymentError):
+    """The provider reports the stored payment method as gone; stop using it."""
+
+
 class ExternalPostNeeded(Exception):
     pass
 

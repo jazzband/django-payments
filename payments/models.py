@@ -10,11 +10,13 @@ import logging
 from uuid import uuid4
 
 from django.db import models
+from django.db import router
 from django.urls import reverse
 from django.utils.translation import gettext_lazy as _
 from phonenumber_field.modelfields import PhoneNumberField
 
 from . import FraudStatus
+from . import MissingPaymentInstrument
 from . import PaymentStatus
 from . import PurchasedItem
 from .core import provider_factory
@@ -196,6 +198,73 @@ class BasePayment(models.Model):
 
     def get_process_url(self) -> str:
         return reverse("process_payment", kwargs={"token": self.token})
+
+    def charge_payment_instrument(self) -> None:
+        """Charge the stored payment instrument for ``self.total``, server-side.
+
+        Reloads the saved payment from the write database first and refuses
+        it unless it is WAITING with a ``token`` and without a
+        ``transaction_id``, which the provider sets once it has placed the
+        charge. Raises MissingPaymentInstrument when
+        ``get_payment_instrument_token()`` returns nothing. Concurrent calls
+        for one payment rely on the provider's idempotency key. Performs no
+        authorization checks; the caller decides who is charged and how
+        much. See
+        :meth:`BasicProvider.charge_payment_instrument
+        <payments.core.BasicProvider.charge_payment_instrument>` for outcomes.
+        """
+        if self._state.adding:
+            raise ValueError("Only saved payments can be charged.")
+        db = router.db_for_write(type(self), instance=self)
+        self.refresh_from_db(using=db)
+        if deferred := self.get_deferred_fields():
+            self.refresh_from_db(using=db, fields=list(deferred))
+        if (
+            self.status != PaymentStatus.WAITING
+            or self.transaction_id
+            or not self.token
+        ):
+            raise ValueError(
+                "Only waiting payments that were not charged yet can be charged."
+            )
+        if not self.get_payment_instrument_token():
+            raise MissingPaymentInstrument("No stored payment instrument to charge")
+        provider = provider_factory(self.variant, self)
+        provider.charge_payment_instrument(self)
+
+    charge_payment_instrument.alters_data = True  # type: ignore[attr-defined]
+
+    def should_store_payment_instrument(self) -> bool:
+        """Return True to ask the provider to store the payment instrument.
+
+        Providers call this when building the checkout, so they can ask the
+        user to consent to storing the instrument.
+        """
+        return False
+
+    def get_payment_instrument_token(self) -> str | None:
+        """Return the stored payment instrument token, or None if none is usable.
+
+        Override to read it from your storage.
+        """
+        return None
+
+    def set_payment_instrument_token(self, token: str, **kwargs) -> None:
+        """Store a payment instrument token returned by the provider.
+
+        Override to save it in your storage. Providers may pass extra
+        provider-specific metadata as keyword arguments.
+        """
+
+    set_payment_instrument_token.alters_data = True  # type: ignore[attr-defined]
+
+    def invalidate_payment_instrument_token(self) -> None:
+        """Stop using the stored token: the provider reports it gone.
+
+        Override to mark it unusable in your storage.
+        """
+
+    invalidate_payment_instrument_token.alters_data = True  # type: ignore[attr-defined]
 
     def capture(self, amount=None) -> None:
         """Capture a pre-authorized payment.

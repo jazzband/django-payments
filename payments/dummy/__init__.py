@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
 from urllib.error import URLError
 from urllib.parse import urlencode
 
@@ -11,6 +12,9 @@ from payments import RedirectNeeded
 from payments.core import BasicProvider
 
 from .forms import DummyForm
+
+if TYPE_CHECKING:
+    from payments.models import BasePayment
 
 
 class DummyProvider(BasicProvider):
@@ -65,6 +69,13 @@ class DummyProvider(BasicProvider):
             payment.captured_amount = payment.total
             return HttpResponseRedirect(payment.get_success_url())
         return HttpResponseRedirect(payment.get_failure_url())
+
+    def charge_payment_instrument(self, payment: BasePayment) -> None:
+        """Charge the stored token; always succeeds."""
+        payment.transaction_id = f"dummy-charge-{payment.token}"
+        payment.captured_amount = payment.total
+        payment.save(update_fields=["transaction_id", "captured_amount"])
+        payment.change_status(PaymentStatus.CONFIRMED)
 
     def capture(self, payment, amount=None):
         payment.change_status(PaymentStatus.CONFIRMED)
