@@ -173,7 +173,7 @@ Webhooks
 A capture can settle later (eCheck, risk review): the payment then stays
 ``WAITING``. PayPal can also deny or refund a payment after the fact. To
 handle these, subscribe to the ``PAYMENT.CAPTURE.COMPLETED``, ``PENDING``,
-``DENIED`` and ``REFUNDED`` events, verify each with PayPal's
+``DENIED``, ``DECLINED`` and ``REFUNDED`` events, verify each with PayPal's
 ``verify-webhook-signature`` API, find the payment by ``resource.custom_id``
 (the payment's ``pk``) and, inside ``transaction.atomic()`` with the row
 fetched by ``select_for_update()``, call
@@ -209,7 +209,8 @@ processed by the provider that created it. Differences:
   logged at error level.
 * An order PayPal is still capturing (HTTP 202, no capture yet) keeps the
   payment ``WAITING`` until its capture webhook; only a ``VOIDED`` order
-  rejects it.
+  rejects it. A renewal order that needs the payer's approval
+  (``PAYER_ACTION_REQUIRED``) is ``REJECTED``.
 * A renewal PayPal declines (422, e.g. ``INSTRUMENT_DECLINED``) is
   ``REJECTED``. Calling ``charge_payment_instrument()`` again on a ``WAITING``
   payment whose order was already created settles that order instead of

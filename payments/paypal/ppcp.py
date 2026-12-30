@@ -417,6 +417,10 @@ class PaypalPPCPProvider(BasicProvider):
         if self._find_capture(capture_data) is None and (
             capture_data.get("status") != "COMPLETED"
         ):
+            vault_id = self._vault_id(payment, capture_data)
+            if vault_id:
+                # Stored once the capture settles (apply_capture_webhook).
+                self._set_attr(payment, "ppcp_pending_vault_id", vault_id)
             payment.save(update_fields=["extra_data"])
             status = self._uncaptured_order_status(capture_data)
             payment.change_status(
@@ -477,6 +481,17 @@ class PaypalPPCPProvider(BasicProvider):
         if order_data.get("status") == "VOIDED":
             return PaymentStatus.REJECTED
         return PaymentStatus.WAITING
+
+    @classmethod
+    def _uncaptured_renewal_status(cls, order_data) -> str:
+        """Like ``_uncaptured_order_status``; no payer is there to act.
+
+        A merchant-initiated renewal PayPal wants the payer to approve
+        would stay ``WAITING`` on every retry, so it is rejected.
+        """
+        if order_data.get("status") == "PAYER_ACTION_REQUIRED":
+            return PaymentStatus.REJECTED
+        return cls._uncaptured_order_status(order_data)
 
     @staticmethod
     def _atomic(payment):
@@ -926,7 +941,7 @@ class PaypalPPCPProvider(BasicProvider):
         ):
             self._fail_renewal(
                 payment,
-                self._uncaptured_order_status(order_data),
+                self._uncaptured_renewal_status(order_data),
                 f"PayPal renewal order status: {order_data.get('status')}",
             )
             return

@@ -1699,15 +1699,16 @@ class ResumedRenewalTests(PPCPTestCase):
 class AsyncCaptureTests(PPCPTestCase):
     """PayPal answers a capture with 202 while it is still processing."""
 
-    def _return(self, *responses):
+    def _return(self, *responses, provider=None):
+        provider = provider or self.provider
         self.payment.extra_data = json.dumps({"ppcp_order": CREATE_ORDER_RESPONSE})
         self.payment.save(update_fields=["extra_data"])
-        self._mock_api(self.provider, list(responses))
+        self._mock_api(provider, list(responses))
         request = self.factory.get(
             self.payment.get_process_url(),
             {"token": ORDER_ID, "PayerID": "PAYER123"},
         )
-        return self.provider.process_data(self.payment, request)
+        return provider.process_data(self.payment, request)
 
     def test_checkout_capture_in_progress_stays_waiting(self):
         response = self._return({"id": ORDER_ID, "status": "APPROVED"})
@@ -1724,6 +1725,32 @@ class AsyncCaptureTests(PPCPTestCase):
         assert response.url == self.payment.get_success_url()
         assert self.payment.persisted["status"] == PaymentStatus.WAITING
         assert self.payment.persisted["transaction_id"] == CAPTURE_ID
+
+    def test_vault_token_of_a_checkout_in_progress_is_stored_once_it_settles(self):
+        self._return(
+            {
+                "id": ORDER_ID,
+                "status": "APPROVED",
+                "payment_source": {
+                    "paypal": {
+                        "attributes": {"vault": {"id": VAULT_ID, "status": "VAULTED"}}
+                    }
+                },
+            },
+            provider=self.vault_provider,
+        )
+
+        self.vault_provider.apply_capture_webhook(
+            self.payment,
+            {
+                "id": CAPTURE_ID,
+                "status": "COMPLETED",
+                "amount": {"currency_code": "USD", "value": "14.31"},
+            },
+        )
+
+        assert self.payment.persisted["status"] == PaymentStatus.CONFIRMED
+        assert self.payment.instrument_token_calls == [(VAULT_ID, {})]
 
     def test_voided_checkout_order_rejects(self):
         response = self._return({"id": ORDER_ID, "status": "VOIDED"})
@@ -1753,6 +1780,19 @@ class AsyncCaptureTests(PPCPTestCase):
         self.vault_provider.charge_payment_instrument(self.payment)
 
         assert self.payment.persisted["status"] == PaymentStatus.REJECTED
+
+    def test_renewal_needing_the_payers_action_rejects(self):
+        self.payment.instrument_token = VAULT_ID
+        created = {"id": ORDER_ID, "status": "CREATED"}
+        self._mock_api(
+            self.vault_provider,
+            [created, {"id": ORDER_ID, "status": "PAYER_ACTION_REQUIRED"}],
+        )
+
+        self.vault_provider.charge_payment_instrument(self.payment)
+
+        assert self.payment.persisted["status"] == PaymentStatus.REJECTED
+        assert "PAYER_ACTION_REQUIRED" in self.payment.persisted["message"]
 
 
 class RenewalDeclineTests(PPCPTestCase):
